@@ -28,23 +28,20 @@ for row in range(size):
     for column in range(size):
         records[(row, column)] = []
         
-# Read in PowerGrid nodelist and edgelist
+# Read in PowerGrid nodelist/edgelist and attribute table
 PG = func.loadPowerGrid('sample-data/sample_edgelist.csv', 'sample-data/sample_nodelist.csv')
+attributeTable = pd.read_csv("sample-data/attributeTable.csv", sep='\t').set_index('nodeType')
 
 # test outputs
 print(PG)
 print(list(PG.edges(data=True)))
 print(nx.get_node_attributes(PG, "Type"))
 
-attributeTable = pd.read_csv("sample-data/attributeTable.csv", sep='\t').set_index('nodeType')
 print(attributeTable)
 
 powerInfo = func.calculateNodePower(PG, attributeTable)
 print(powerInfo)
-
-totalSupply, totalDemand = func.calculateFlow(PG, attributeTable)
-print(totalSupply, totalDemand)
-print(totalSupply >= totalDemand)
+print(powerInfo['supply'].agg('sum') >= powerInfo['demand'].agg('sum'))
 
 """
 SIMULATION
@@ -55,5 +52,9 @@ currState = "Clear"
 
 for i in range(steps):
     currState = func.nextWeatherState(currState)
+    powerInfo = func.calculateNodePower(PG, attributeTable)
+    if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
+        func.resolveShortage(PG, powerInfo)
+
 """
 

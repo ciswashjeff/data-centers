@@ -52,27 +52,10 @@ def calculateNodePower(PG, attributeTable):
             "supply": float(supply),
             "demand": float(demand),
         }
+        
+    nodePower = pd.DataFrame.from_dict(nodePower, orient='index')
 
     return nodePower
-    
-def calculateFlow(PG, attributeTable):
-    """
-    Calculate total grid supply
-    and total grid demand.
-    """
-
-    totalSupply = 0
-    totalDemand = 0
-
-    # Add up values from every node
-    for node in PG.nodes:
-
-        nodeType = PG.nodes[node]["Type"]
-
-        totalSupply += float(attributeTable.at[nodeType, 'baseSupply'])
-        totalDemand += float(attributeTable.at[nodeType, 'baseDemand'])
-
-    return totalSupply, totalDemand
     
 def nextWeatherState(currState):
     MKWeather = pd.read_csv("weatherData/markov_chains/markov_chain_weather.csv", index_col=0)
