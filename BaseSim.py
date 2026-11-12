@@ -17,8 +17,8 @@ nodeType = {"solar":[], "wind":[], "hydroelectric":[], "nuclear":[], "thermal":[
 #Power edge types
 edgeType = {"d":[], "t":[]}
 
-#Urban is 10000 or greater within a square mile
-#Suburban is between 1000 and 10000 within a square mile
+#Urban is 10000 or greater within a square mile (assume 10000)
+#Suburban is between 1000 and 10000 within a square mile (assume 5000)
 #Nature is less than 1000 within a square mile3
 
 def loadInitialState(filename):
