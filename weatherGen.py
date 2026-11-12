@@ -2,21 +2,20 @@
 
 import pandas as pd
 import numpy as np
-import random
 
 weatherCodes = {
     "Clear": [0, 1, 2, 3, 45, 48],
-    "Raining": [51, 53, 55, 61, 63, 65, 80, 81, 82],
-    "Thunderstorm": [95, 96, 97, 99],
+    "Raining": [51, 53, 55, 61, 63, 80, 81, 82],
+    "Storm": [95, 96, 97, 99, 65],
     "Snowing": [71, 73, 75, 77, 85, 86],
     "Hail": [56, 57, 66, 67]
 }
 
-def genMKChain():
+def genMKChain_Weather():
     data = pd.read_csv("weatherData/sample weather (washington,pa).csv", header=1)
     data = data.dropna().reset_index()
 
-    data_dict = {"Clear": [], "Raining": [], "Thunderstorm": [], "Snowing": [], "Hail": []}
+    data_dict = {"Clear": [], "Raining": [], "Storm": [], "Snowing": [], "Hail": []}
 
     print(data)
 
@@ -57,8 +56,16 @@ def genMKChain():
 
     markov_df.to_csv("weatherData/markov_chains/markov_chain_weather.csv")
 
+# Takes an input of the current weather state of the simulation and returns
+# a new weather state that is randomly selected using the markov_chain_weather
+# probabilities.
 def nextWeatherState(currState):
-    rng = random.random()
-    print(rng)
+    MKWeather = pd.read_csv("weatherData/markov_chains/markov_chain_weather.csv", index_col=0)
+    currRow = MKWeather.loc[currState].to_list()
 
-genMKChain()
+    nextState = np.random.choice(len(currRow), p=currRow)
+
+    return MKWeather.keys()[nextState]
+
+for i in range(0, 100):
+    print(nextWeatherState("Clear"))
