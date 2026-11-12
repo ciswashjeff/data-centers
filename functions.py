@@ -28,10 +28,9 @@ def loadPowerGrid(edgelist, nodelist):
 
     return PG
     
-def calculateNodePower(PG):
+def calculateNodePower(PG, attributeTable):
     """
-    Calculate supply, demand, and net power
-    for every node in the graph.
+    Calculate supply and demand for every node in the graph.
     """
 
     nodePower = {}
@@ -44,20 +43,19 @@ def calculateNodePower(PG):
 
         # Look up supply and demand values
         # Returns 0 if the type is not found
-        supply = supplyTable.get(nodeType, 0)
-        demand = demandTable.get(nodeType, 0)
+        supply = attributeTable.at[nodeType, 'baseSupply']
+        demand = attributeTable.at[nodeType, 'baseDemand']
 
         # Store results for this node
         nodePower[node] = {
             "type": nodeType,
-            "supply": supply,
-            "demand": demand,
-            "net": supply - demand
+            "supply": float(supply),
+            "demand": float(demand),
         }
 
     return nodePower
     
-def calculateFlow(PG):
+def calculateFlow(PG, attributeTable):
     """
     Calculate total grid supply
     and total grid demand.
@@ -71,8 +69,8 @@ def calculateFlow(PG):
 
         nodeType = PG.nodes[node]["Type"]
 
-        totalSupply += supplyTable.get(nodeType, 0)
-        totalDemand += demandTable.get(nodeType, 0)
+        totalSupply += float(attributeTable.at[nodeType, 'baseSupply'])
+        totalDemand += float(attributeTable.at[nodeType, 'baseDemand'])
 
     return totalSupply, totalDemand
     

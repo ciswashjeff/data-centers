@@ -16,9 +16,6 @@ state = []
 #Add a list to track number of living cells per step
 records = {}
 
-#Power node types
-nodeType = {"solar":[], "wind":[], "hydroelectric":[], "nuclear":[], "thermal":[],"datacenter":[],"tsubstation":[],"dsubstation":[],"urban":[],"suburban":[]}
-
 #Power edge types
 edgeType = {"d":[], "t":[]}
 
@@ -39,13 +36,24 @@ print(PG)
 print(list(PG.edges(data=True)))
 print(nx.get_node_attributes(PG, "Type"))
 
+attributeTable = pd.read_csv("sample-data/attributeTable.csv", sep='\t').set_index('nodeType')
+print(attributeTable)
+
+powerInfo = func.calculateNodePower(PG, attributeTable)
+print(powerInfo)
+
+totalSupply, totalDemand = func.calculateFlow(PG, attributeTable)
+print(totalSupply, totalDemand)
+print(totalSupply >= totalDemand)
+
 """
 SIMULATION
 """
-
+"""
 steps = 10
 currState = "Clear"
 
 for i in range(steps):
     currState = func.nextWeatherState(currState)
-    
+"""
+

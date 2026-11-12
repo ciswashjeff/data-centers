@@ -1,0 +1,11 @@
+nodeType	baseSupply	baseDemand
+solar	100	0
+wind	150	0
+hydroelectric	550	0
+nuclear	1000	0
+thermal	750	0
+datacenter	0	400
+tsub	0	0
+dsub	0	0
+urban	0	250
+suburban	0	100
