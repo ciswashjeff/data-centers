@@ -38,8 +38,8 @@ def displayGrid(state):
     color_state = [[colors[v] for v in row] for row in state]
 
     fig, ax = plt.subplots(figsize=(8, 8))
-
-    img = ax.imshow(color_state, interpolation='nearest')
+    # Forgot we were setting our origin to lower, now the county is right side up. when using csvs generated from enviro_Grid_generator...census.py
+    img = ax.imshow(color_state, interpolation='nearest', origin='lower')
 
     ax.set_title("EnviroGrid State")
     ax.set_xlabel("Columns")
