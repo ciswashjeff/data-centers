@@ -22,9 +22,10 @@ def loadPowerGrid(edgelist, nodelist):
     PG = nx.from_pandas_edgelist(powerEdges, source="source", target="target", edge_attr=True)
     
     nodes = [n for n in PG.nodes]
-    listofType = list(powerNodes["type"])
-    combinedList = dict(zip(nodes, listofType))
-    nx.set_node_attributes(PG, combinedList, "Type")
+    for col in powerNodes:
+        listofType = list(powerNodes[col])
+        combinedList = dict(zip(nodes, listofType))
+        nx.set_node_attributes(PG, combinedList, col)
 
     return PG
     
@@ -39,7 +40,7 @@ def calculateNodePower(PG, attributeTable):
     for node in PG.nodes:
 
         # Get the node type
-        nodeType = PG.nodes[node]["Type"]
+        nodeType = PG.nodes[node]["type"]
 
         # Look up supply and demand values
         # Returns 0 if the type is not found

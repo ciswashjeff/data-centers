@@ -17,7 +17,7 @@ state = []
 records = {}
 
 #Power edge types
-edgeType = {"d":[], "t":[]}
+edgeType = {"ehv":[], "hv":[], "p":[]}
 
 # load in EnviroGrid
 state = func.loadInitialState("sample-data/sample-EnviroGrid.csv")
@@ -30,18 +30,22 @@ for row in range(size):
         
 # Read in PowerGrid nodelist/edgelist and attribute table
 PG = func.loadPowerGrid('sample-data/sample_edgelist.csv', 'sample-data/sample_nodelist.csv')
-attributeTable = pd.read_csv("sample-data/attributeTable.csv", sep='\t').set_index('nodeType')
+attributeTable = pd.read_csv("sample-data/attributeTable.tsv", sep='\t').set_index('nodeType')
+edgeAttributeTable = pd.read_csv("sample-data/edgeAttributeTable.tsv", sep='\t').set_index('edgeType')
 
 # test outputs
+'''
 print(PG)
 print(list(PG.edges(data=True)))
-print(nx.get_node_attributes(PG, "Type"))
+print(list(PG.nodes(data=True)))
 
 print(attributeTable)
+print(edgeAttributeTable)
 
 powerInfo = func.calculateNodePower(PG, attributeTable)
 print(powerInfo)
 print(powerInfo['supply'].agg('sum') >= powerInfo['demand'].agg('sum'))
+'''
 
 """
 SIMULATION
