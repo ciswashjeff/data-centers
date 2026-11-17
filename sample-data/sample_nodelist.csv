@@ -1,5 +1,5 @@
-id,type
-"(2,19)",solar
-"(3,19)",tsub
-"(10,18)",dsub
-"(17,18)",suburban
+id,type,area,status
+"(2,19)",solar,1,online
+"(3,19)",tsub,1,online
+"(10,18)",dsub,1,online
+"(17,18)",suburban,14,online

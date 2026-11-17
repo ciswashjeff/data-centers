@@ -5,6 +5,9 @@ import matplotlib.pyplot as plt
 import matplotlib.animation as ani
 import networkx as nx
 import functions as func
+import numexpr as ne
+import gui 
+
 
 """
 INITIALIZATION
@@ -17,7 +20,7 @@ state = []
 records = {}
 
 #Power edge types
-edgeType = {"d":[], "t":[]}
+edgeType = {"ehv":[], "hv":[], "p":[]}
 
 # load in EnviroGrid
 state = func.loadInitialState("sample-data/sample-EnviroGrid.csv")
@@ -30,31 +33,57 @@ for row in range(size):
         
 # Read in PowerGrid nodelist/edgelist and attribute table
 PG = func.loadPowerGrid('sample-data/sample_edgelist.csv', 'sample-data/sample_nodelist.csv')
-attributeTable = pd.read_csv("sample-data/attributeTable.csv", sep='\t').set_index('nodeType')
+attributeTable = pd.read_csv("sample-data/attributeTable.tsv", sep='\t').set_index('nodeType')
+edgeAttributeTable = pd.read_csv("sample-data/edgeAttributeTable.tsv", sep='\t').set_index('edgeType')
+
+ambientMultiplierTable = pd.read_csv("sample-data/ambientMultiplierTable.csv").set_index('type')
+weatherMultiplierTable = pd.read_csv("sample-data/weatherMultiplierTable.csv").set_index('type')
 
 # test outputs
+
 print(PG)
 print(list(PG.edges(data=True)))
-print(nx.get_node_attributes(PG, "Type"))
+print(list(PG.nodes(data=True)))
+
 
 print(attributeTable)
-
-powerInfo = func.calculateNodePower(PG, attributeTable)
-print(powerInfo)
-print(powerInfo['supply'].agg('sum') >= powerInfo['demand'].agg('sum'))
+print(edgeAttributeTable)
+print(ambientMultiplierTable)
+print(weatherMultiplierTable)
 
 """
 SIMULATION
 """
-"""
+
 steps = 10
+temp = 25
+wind = 5
 currState = "Clear"
+importance = ['suburban', 'urban', 'datacenter']
+supplyHistory = []   # total power supply at each step
+weatherHistory = []  # weather state (currState) at each step
+
+print(func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind, currState))
 
 for i in range(steps):
-    currState = func.nextWeatherState(currState)
-    powerInfo = func.calculateNodePower(PG, attributeTable)
+    currState = func.nextWeatherState(currState, temp)
+    powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind, currState)
+    
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
-        func.resolveShortage(PG, powerInfo)
+        func.blackout(PG, importance)
+        func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind)
+    
+    supplyHistory.append(powerInfo['supply'].agg('sum'))
+    weatherHistory.append(currState)
 
-"""
+def runGUI():
+    gui.run(state=state,
+            records=records,
+            PG=PG,
+            attributeTable=attributeTable,
+            edgeAttributeTable=edgeAttributeTable,
+            supplyHistory=supplyHistory,
+            weatherHistory=weatherHistory,
+            temperature=temp)
 
+runGUI()

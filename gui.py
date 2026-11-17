@@ -1,0 +1,656 @@
+"""
+PyQt6 GUI for the EnviroGrid / PowerGrid simulation.
+
+Layout (from the whiteboard sketch):
+  - Left:  weather readout (top-left), grid + network overlay, legend strip,
+           node-symbol key, step slider with play/pause.
+  - Right: collapsible panel with air / heat / water tabs, "Show PowerNet"
+           checkbox, two exportable graphs, and blank space for future use.
+
+Everything data-related goes through SimulationModel, which wraps the objects
+built in main.py (state, records, PG, attributeTable, ...). This file does NOT
+load any data itself and does not import main.py; main.py calls gui.run(...)
+after the simulation has finished (see runGUI() in main.py).
+Until per-cell air/heat/water values are appended to `records`, the heatmap
+and the top graph show "No data yet".
+"""
+
+import csv
+import itertools
+import math
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import networkx as nx
+
+import matplotlib.patheffects as pe  # (no matplotlib.use(): we embed the Qt canvas directly, leaving main.py's pyplot backend alone)
+from matplotlib import colormaps
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.colors import ListedColormap, to_hex
+from matplotlib.figure import Figure
+
+from PyQt6.QtCore import Qt, QPointF, QRect, QTimer, QVariantAnimation
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPen, QPolygonF
+from PyQt6.QtWidgets import (
+    QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
+    QPushButton, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget,
+)
+
+
+# =============================================================================
+# CONFIGURATION  (edit these in code; nothing here is adjustable in the GUI)
+# =============================================================================
+
+# --- weather / temperature readout (top-left). Change these in code. ---
+# The temperature comes from main.py (testTemp); the condition is the weather
+# state recorded at each step (currState).
+TEMPERATURE_UNIT = "°F"      # CONFIRM: unit of testTemp in main.py
+WIND_MPH = None              # set a number to show wind in the readout (None hides it)
+WEATHER_ICONS = {"Clear": "☀", "Cloudy": "☁", "Rain": "🌧", "Storm": "⛈"}  # unknown states get no icon
+
+# --- simulation ---
+PLAY_INTERVAL_MS = 200       # animation speed
+VARIABLES = ("air", "heat", "water")
+
+# Aggregate used for the "aggregate of all squares" graph (np.nansum, np.nanmean, ...)
+AGGREGATE_FUNC = np.nansum
+
+# --- base grid colors: colorblind-safe triad (Okabe-Ito) ---
+CELL_LABELS = {0: "Nature", 1: "Suburban", 2: "Urban"}
+CELL_COLORS = {0: "#009E73", 1: "#E69F00", 2: "#0072B2"}
+NO_DATA_COLOR = "#BDBDBD"    # value -1 (and missing heatmap data)
+
+# --- one colorblind-safe sequential colormap per tab ---
+HEATMAP_CMAPS = {"air": "cividis", "heat": "inferno", "water": "YlGnBu"}
+
+# --- network styling ---
+NODE_TYPE_ATTR = "Type"          # node attribute (see nx.get_node_attributes(PG, "Type"))
+EDGE_TYPE_ATTRS = ("edgeType", "Type", "type")   # edge attribute names tried in order (CONFIRM)
+# Marker per node type. Optionally read it from a column of attributeTable instead:
+NODE_MARKER_COLUMN = None        # e.g. "marker" if attributeTable has such a column
+NODE_MARKERS = {}                # e.g. {"Substation": "s", "House": "o"}; matplotlib markers
+AUTO_MARKERS = ["o", "s", "^", "*"]   # used for any type without an assigned marker
+# Power plant types get their own color (type -> color). Everything else is DEFAULT.
+POWER_PLANT_COLORS = {}          # e.g. {"Coal": "#000000", "Solar": "#F0E442", "Wind": "#56B4E9"}
+DEFAULT_NODE_COLOR = "#222222"
+EDGE_STYLES = {                  # edge type -> (label, linewidth, linestyle)  (CONFIRM meanings)
+    "ehv": ("ehv", 3.0, "-"),
+    "hv": ("hv", 2.0, "-"),
+    "p": ("p", 1.2, "--"),
+}
+
+GRAPH_COLORS = {"top": "#0072B2", "bottom": "#D55E00"}
+PANEL_WIDTH = 400
+
+
+# =============================================================================
+# DATA MODEL  (mirrors main.py's structures)
+# =============================================================================
+
+class SimulationModel:
+    """
+    Wraps the objects main.py builds, plus accessors for the GUI. Lists and
+    dicts are referenced, not copied, so data appended later stays visible
+    (call window.reload_data() afterwards).
+
+    records contract (to be filled by the simulation in main.py):
+        records[(row, column)] -> list indexed by step, each entry a dict
+        {"air": float, "heat": float, "water": float}
+    supply_history[step]  -> total energy supply at that step
+    weather_history[step] -> weather state string at that step
+    """
+
+    def __init__(self, state, records, PG, attributeTable, edgeAttributeTable,
+                 supplyHistory, weatherHistory, temperature):
+        self.state = state
+        self.size = len(state)
+        self.state_array = np.array(state, dtype=float)
+
+        self.records = records
+        self.supply_history = supplyHistory
+        self.weather_history = weatherHistory
+        self.temperature = temperature
+
+        self.PG = PG
+        self.attributeTable = attributeTable
+        self.edgeAttributeTable = edgeAttributeTable
+
+        self._agg_cache = {}
+        self._range_cache = {}
+        self.node_styles = self._build_node_styles()
+
+    def weather_at(self, step):
+        if step < len(self.weather_history):
+            return self.weather_history[step]
+        return None
+        self._agg_cache = {}
+        self._range_cache = {}
+
+    # ---- steps ----
+    @property
+    def n_steps(self):
+        observed = max((len(v) for v in self.records.values()), default=0)
+        observed = max(observed, len(self.supply_history))
+        return max(observed, 1)
+
+    def invalidate_cache(self):
+        """Call after records / supply_history change."""
+        self._agg_cache.clear()
+        self._range_cache.clear()
+
+    # ---- grid values ----
+    def _cell_value(self, rc, var, step):
+        history = self.records.get(rc, [])
+        if step < len(history) and isinstance(history[step], dict):
+            return history[step].get(var, np.nan)
+        return np.nan
+
+    def values_at(self, var, step):
+        """size x size array of `var` at `step`; NaN where no data or state == -1."""
+        out = np.full((self.size, self.size), np.nan)
+        for r in range(self.size):
+            for c in range(self.size):
+                if self.state_array[r, c] >= 0:
+                    out[r, c] = self._cell_value((r, c), var, step)
+        return out
+
+    def aggregate_series(self, var):
+        """Aggregate over all (non -1) squares at every step."""
+        if var not in self._agg_cache:
+            series = []
+            for step in range(self.n_steps):
+                vals = self.values_at(var, step)
+                series.append(AGGREGATE_FUNC(vals) if np.isfinite(vals).any() else np.nan)
+            self._agg_cache[var] = np.array(series, dtype=float)
+        return self._agg_cache[var]
+
+    def value_range(self, var):
+        """(min, max) of `var` across all steps, for a stable heatmap scale."""
+        if var not in self._range_cache:
+            lo, hi = np.inf, -np.inf
+            for step in range(self.n_steps):
+                vals = self.values_at(var, step)
+                if np.isfinite(vals).any():
+                    lo = min(lo, np.nanmin(vals))
+                    hi = max(hi, np.nanmax(vals))
+            self._range_cache[var] = (lo, hi) if lo <= hi else (0.0, 1.0)
+        return self._range_cache[var]
+
+    def supply_series(self):
+        out = np.full(self.n_steps, np.nan)
+        for i, v in enumerate(self.supply_history[: self.n_steps]):
+            out[i] = v
+        return out
+
+    # ---- network ----
+    def _build_node_styles(self):
+        """node type -> (marker, color)."""
+        types = sorted(
+            {d.get(NODE_TYPE_ATTR) for _, d in self.PG.nodes(data=True)}, key=str
+        )
+        auto = itertools.cycle(AUTO_MARKERS)
+        styles = {}
+        for t in types:
+            marker = NODE_MARKERS.get(t)
+            if (marker is None and NODE_MARKER_COLUMN
+                    and t in self.attributeTable.index
+                    and NODE_MARKER_COLUMN in self.attributeTable.columns):
+                marker = self.attributeTable.loc[t, NODE_MARKER_COLUMN]
+            if marker is None:
+                marker = next(auto)
+            styles[t] = (marker, POWER_PLANT_COLORS.get(t, DEFAULT_NODE_COLOR))
+        return styles
+
+
+# =============================================================================
+# GRID VIEW  
+# =============================================================================
+
+class GridView(FigureCanvas):
+    def __init__(self, model):
+        self.model = model
+        fig = Figure(layout=None)
+        super().__init__(fig)
+        self.ax = fig.add_axes([0.01, 0.01, 0.98, 0.98])
+        self.var = None          # None -> base grid, else "air"/"heat"/"water"
+        self.step = 0
+        self.show_network = True
+
+        base = ListedColormap([CELL_COLORS[0], CELL_COLORS[1], CELL_COLORS[2]])
+        base.set_bad(NO_DATA_COLOR)
+        self.base_cmap = base
+        self.redraw()
+
+    def set_view(self, var, step, show_network):
+        self.var, self.step, self.show_network = var, step, show_network
+        self.redraw()
+
+    def heat_cmap(self, var):
+        cmap = colormaps[HEATMAP_CMAPS[var]].copy()
+        cmap.set_bad(NO_DATA_COLOR)
+        return cmap
+
+    def redraw(self):
+        m, ax = self.model, self.ax
+        ax.clear()
+
+        if self.var is None:
+            data = np.ma.masked_where(m.state_array < 0, m.state_array)
+            ax.imshow(data, cmap=self.base_cmap, vmin=0, vmax=2, interpolation="nearest")
+        else:
+            data = np.ma.masked_invalid(m.values_at(self.var, self.step))
+            lo, hi = m.value_range(self.var)
+            if lo == hi:
+                hi = lo + 1
+            ax.imshow(data, cmap=self.heat_cmap(self.var), vmin=lo, vmax=hi,
+                      interpolation="nearest")
+
+        n = m.size
+        ax.set_xticks(np.arange(-0.5, n, 1), minor=True)
+        ax.set_yticks(np.arange(-0.5, n, 1), minor=True)
+        ax.grid(which="minor", color="white", linewidth=0.6)
+        ax.tick_params(which="both", length=0, labelbottom=False, labelleft=False)
+
+        if self.show_network:
+            self._draw_network()
+        self.draw_idle()
+
+    def _draw_network(self):
+        """Node ids are (row, column) tuples -> plotted at x=column, y=row."""
+        PG, ax = self.model.PG, self.ax
+        outline = [pe.withStroke(linewidth=4, foreground="white")]
+
+        for u, v, d in PG.edges(data=True):
+            _, lw, ls = EDGE_STYLES.get(edge_type_of(d), ("", 1.5, "-"))
+            ax.plot([u[1], v[1]], [u[0], v[0]], color="black", linewidth=lw,
+                    linestyle=ls, zorder=2, path_effects=outline)
+
+        by_type = {}
+        for node, d in PG.nodes(data=True):
+            by_type.setdefault(d.get(NODE_TYPE_ATTR), []).append(node)
+        for t, nodes in by_type.items():
+            marker, color = self.model.node_styles[t]
+            ax.scatter([n[1] for n in nodes], [n[0] for n in nodes], marker=marker,
+                       s=170, c=color, edgecolors="white", linewidths=1.2, zorder=3)
+        ax.set_xlim(-0.5, self.model.size - 0.5)
+        ax.set_ylim(self.model.size - 0.5, -0.5)
+
+
+# =============================================================================
+# LEGEND WIDGETS
+# =============================================================================
+
+def edge_type_of(data):
+    """Edge type from an edge's attribute dict (tries EDGE_TYPE_ATTRS in order)."""
+    for key in EDGE_TYPE_ATTRS:
+        if key in data:
+            return data[key]
+    return None
+
+
+def _qcolor(c):
+    return QColor(to_hex(c))
+
+
+class LegendWidget(QWidget):
+    """Categorical swatches for the base grid, gradient bar for heatmaps."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(68)
+        self.mode = "categories"
+        self.cmap = None
+        self.lo = self.hi = 0.0
+        self.label = ""
+
+    def set_categories(self):
+        self.mode = "categories"
+        self.update()
+
+    def set_heatmap(self, cmap, lo, hi, label):
+        self.mode, self.cmap, self.lo, self.hi, self.label = "heatmap", cmap, lo, hi, label
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(self.palette().text().color()))
+        if self.mode == "categories":
+            items = [(CELL_LABELS[k], CELL_COLORS[k]) for k in (0, 1, 2)]
+            items.append(("No data (-1)", NO_DATA_COLOR))
+            x = 6
+            for text, color in items:
+                p.fillRect(QRect(x, 14, 18, 18), _qcolor(color))
+                p.drawText(QRect(x + 24, 12, 90, 22), Qt.AlignmentFlag.AlignVCenter, text)
+                x += 120
+        else:
+            w = max(self.width() - 12, 10)
+            grad = QLinearGradient(6, 0, 6 + w, 0)
+            for i in range(17):
+                r, g, b, _a = self.cmap(i / 16)
+                grad.setColorAt(i / 16, QColor.fromRgbF(r, g, b))
+            p.fillRect(QRect(6, 18, w, 14), grad)
+            p.drawText(QRect(6, 0, w, 16), Qt.AlignmentFlag.AlignLeft, f"{self.label}  {self.lo:.3g}")
+            p.drawText(QRect(6, 0, w, 16), Qt.AlignmentFlag.AlignRight, f"{self.hi:.3g}")
+            p.drawText(QRect(6, 34, w, 12), Qt.AlignmentFlag.AlignLeft, "grey = no data")
+
+
+class SymbolKeyWidget(QWidget):
+    """Key for network node types (marker + color) and edge types."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.setMinimumHeight(68)
+        self.nodes = [(str(t), mk, col) for t, (mk, col) in model.node_styles.items()]
+        self.edges = [(lbl, lw, ls) for (lbl, lw, ls) in EDGE_STYLES.values()]
+
+    @staticmethod
+    def _marker_polygon(marker, c, r):
+        if marker == "s":
+            return QPolygonF([QPointF(c.x() - r, c.y() - r), QPointF(c.x() + r, c.y() - r),
+                              QPointF(c.x() + r, c.y() + r), QPointF(c.x() - r, c.y() + r)])
+        if marker == "^":
+            return QPolygonF([QPointF(c.x(), c.y() - r), QPointF(c.x() + r, c.y() + r),
+                              QPointF(c.x() - r, c.y() + r)])
+        if marker == "*":
+            pts = []
+            for i in range(10):
+                ang = -math.pi / 2 + i * math.pi / 5
+                rad = r * 1.2 if i % 2 == 0 else r * 0.5
+                pts.append(QPointF(c.x() + rad * math.cos(ang), c.y() + rad * math.sin(ang)))
+            return QPolygonF(pts)
+        return None  # circle / fallback
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        text_pen = QPen(self.palette().text().color())
+        x, y = 6, 4
+        for text, marker, color in self.nodes:
+            p.setPen(QPen(QColor("white"), 1))
+            p.setBrush(_qcolor(color))
+            c = QPointF(x + 7, y + 8)
+            poly = self._marker_polygon(marker, c, 6)
+            if poly is None:
+                p.drawEllipse(c, 6, 6)
+            else:
+                p.drawPolygon(poly)
+            p.setPen(text_pen)
+            p.drawText(QRect(x + 18, y, 80, 16), Qt.AlignmentFlag.AlignVCenter, text)
+            x += 100
+            if x > self.width() - 100:
+                x, y = 6, y + 18
+        x, y = 6, y + 22
+        for text, lw, ls in self.edges:
+            pen = QPen(self.palette().text().color(), lw)
+            pen.setStyle(Qt.PenStyle.DashLine if ls == "--" else Qt.PenStyle.SolidLine)
+            p.setPen(pen)
+            p.drawLine(x, y + 8, x + 24, y + 8)
+            p.setPen(text_pen)
+            p.drawText(QRect(x + 30, y, 90, 16), Qt.AlignmentFlag.AlignVCenter, text)
+            x += 130
+
+
+# =============================================================================
+# EXPORTABLE GRAPH
+# =============================================================================
+
+class GraphPanel(QWidget):
+    FILTERS = {"PNG image (*.png)": ".png", "SVG image (*.svg)": ".svg",
+               "CSV data (*.csv)": ".csv"}
+
+    def __init__(self, title, color):
+        super().__init__()
+        self.title, self.color = title, color
+        self.x, self.series = [], {}
+
+        self.figure = Figure(layout="constrained")
+        self.canvas = FigureCanvas(self.figure)
+        self.ax = self.figure.add_subplot(111)
+        self.canvas.setMinimumHeight(190)
+
+        self.export_btn = QPushButton("Export…")
+        self.export_btn.clicked.connect(self.export)
+
+        top = QHBoxLayout()
+        top.addStretch(1)
+        top.addWidget(self.export_btn)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(top)
+        layout.addWidget(self.canvas)
+
+    def set_data(self, title, x, series, ylabel, marker_x=None):
+        self.title, self.x, self.series = title, list(x), series
+        ax = self.ax
+        ax.clear()
+        has_data = False
+        for name, y in series.items():
+            y = np.asarray(y, dtype=float)
+            has_data |= bool(np.isfinite(y).any())
+            ax.plot(self.x, y, label=name, color=self.color, linewidth=1.8)
+        if marker_x is not None:
+            ax.axvline(marker_x, color="0.4", linestyle=":", linewidth=1)
+        if not has_data:
+            ax.text(0.5, 0.5, "No data yet", transform=ax.transAxes,
+                    ha="center", va="center", color="0.5")
+        ax.set_title(title, fontsize=10)
+        ax.set_xlabel("Simulation step")
+        ax.set_ylabel(ylabel)
+        ax.set_xlim(0, max(len(self.x) - 1, 1))
+        self.canvas.draw_idle()
+
+    def export(self):
+        default = self.title.lower().replace(" ", "_")
+        path, selected = QFileDialog.getSaveFileName(
+            self, "Export graph", default, ";;".join(self.FILTERS))
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in self.FILTERS.values():
+            ext = self.FILTERS.get(selected, ".png")
+            path += ext
+        if ext == ".csv":
+            names = list(self.series)
+            with open(path, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["step"] + names)
+                for i, step in enumerate(self.x):
+                    w.writerow([step] + [self.series[n][i] for n in names])
+        else:
+            self.figure.savefig(path, format=ext[1:], dpi=200)
+
+
+# =============================================================================
+# MAIN WINDOW
+# =============================================================================
+
+class MainWindow(QMainWindow):
+    def __init__(self, model):
+        super().__init__()
+        self.setWindowTitle("EnviroGrid / PowerGrid Simulation")
+        self.model = model
+        self.active_var = None     # variable driving the heatmap (None = base grid)
+        self.graph_var = VARIABLES[0]
+
+        # ---------- left side ----------
+        self.weather_label = QLabel()
+        self.weather_label.setStyleSheet("font-size: 16px; font-weight: bold;")
+
+        self.grid = GridView(model)
+        self.legend = LegendWidget()
+        self.symbol_key = SymbolKeyWidget(model)
+
+        legend_row = QHBoxLayout()
+        legend_row.addWidget(self.legend, 3)
+        legend_row.addWidget(self.symbol_key, 2)
+
+        self.play_btn = QPushButton("▶ Play")
+        self.play_btn.setFixedWidth(80)
+        self.play_btn.clicked.connect(self.toggle_play)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, model.n_steps - 1)
+        self.slider.valueChanged.connect(self.refresh)
+        self.step_label = QLabel()
+        self.step_label.setMinimumWidth(110)
+
+        slider_row = QHBoxLayout()
+        slider_row.addWidget(self.play_btn)
+        slider_row.addWidget(self.slider, 1)
+        slider_row.addWidget(self.step_label)
+
+        left = QVBoxLayout()
+        left.addWidget(self.weather_label)
+        left.addWidget(self.grid, 1)
+        left.addLayout(legend_row)
+        left.addLayout(slider_row)
+        left_widget = QWidget()
+        left_widget.setLayout(left)
+
+        # ---------- right (collapsible) panel ----------
+        self.tab_buttons = {}
+        tab_row = QHBoxLayout()
+        for var in VARIABLES:
+            b = QPushButton(var.capitalize())
+            b.setCheckable(True)
+            b.clicked.connect(lambda _checked, v=var: self.on_tab_clicked(v))
+            self.tab_buttons[var] = b
+            tab_row.addWidget(b)
+
+        self.net_check = QCheckBox("Show PowerNet™")
+        self.net_check.setChecked(True)
+        self.net_check.toggled.connect(self.refresh)
+
+        self.top_graph = GraphPanel("Aggregate", GRAPH_COLORS["top"])
+        self.bottom_graph = GraphPanel("Energy supply", GRAPH_COLORS["bottom"])
+
+        inner = QWidget()
+        inner.setFixedWidth(PANEL_WIDTH)
+        inner_layout = QVBoxLayout(inner)
+        inner_layout.addLayout(tab_row)
+        inner_layout.addWidget(self.net_check)
+        inner_layout.addWidget(self.top_graph)
+        inner_layout.addWidget(self.bottom_graph)
+        inner_layout.addStretch(1)   # blank space reserved for future widgets
+
+        self.panel = QWidget()
+        panel_layout = QVBoxLayout(self.panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.addWidget(inner)
+        self.panel.setFixedWidth(PANEL_WIDTH)
+
+        self.collapse_btn = QToolButton()
+        self.collapse_btn.setArrowType(Qt.ArrowType.RightArrow)
+        self.collapse_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.collapse_btn.setFixedWidth(18)
+        self.collapse_btn.clicked.connect(self.toggle_panel)
+        self.panel_open = True
+        self.panel_anim = QVariantAnimation(self)
+        self.panel_anim.setDuration(180)
+        self.panel_anim.valueChanged.connect(lambda v: self.panel.setFixedWidth(int(v)))
+
+        central = QWidget()
+        root = QHBoxLayout(central)
+        root.addWidget(left_widget, 1)
+        root.addWidget(self.collapse_btn)
+        root.addWidget(self.panel)
+        self.setCentralWidget(central)
+        self.resize(1400, 850)
+
+        # ---------- animation timer ----------
+        self.timer = QTimer(self)
+        self.timer.setInterval(PLAY_INTERVAL_MS)
+        self.timer.timeout.connect(self.advance)
+
+        self.refresh()
+
+    # ----- helpers -----
+    def _weather_text(self, step):
+        cond = self.model.weather_at(step)
+        parts = [f"{self.model.temperature} {TEMPERATURE_UNIT}"]
+        if cond:
+            parts.append(f"{WEATHER_ICONS.get(cond, '')} {cond}".strip())
+        if WIND_MPH is not None:
+            parts.append(f"{WIND_MPH} mph")
+        return "   ".join(parts)
+
+    def reload_data(self):
+        """Call after the simulation has filled records / supply_history."""
+        self.model.invalidate_cache()
+        self.slider.setRange(0, self.model.n_steps - 1)
+        self.refresh()
+
+    # ----- slots -----
+    def on_tab_clicked(self, var):
+        # Clicking the active tab again returns to the base grid (see notes).
+        self.active_var = None if self.active_var == var else var
+        if self.active_var:
+            self.graph_var = var
+        for v, b in self.tab_buttons.items():
+            b.setChecked(v == self.active_var)
+        self.refresh()
+
+    def toggle_panel(self):
+        self.panel_open = not self.panel_open
+        self.panel_anim.stop()
+        self.panel_anim.setStartValue(self.panel.width())
+        self.panel_anim.setEndValue(PANEL_WIDTH if self.panel_open else 0)
+        self.panel_anim.start()
+        self.collapse_btn.setArrowType(
+            Qt.ArrowType.RightArrow if self.panel_open else Qt.ArrowType.LeftArrow)
+
+    def toggle_play(self):
+        if self.timer.isActive():
+            self.timer.stop()
+            self.play_btn.setText("▶ Play")
+        else:
+            if self.slider.value() >= self.slider.maximum():
+                self.slider.setValue(0)
+            self.timer.start()
+            self.play_btn.setText("⏸ Pause")
+
+    def advance(self):
+        if self.slider.value() < self.slider.maximum():
+            self.slider.setValue(self.slider.value() + 1)
+        else:
+            self.toggle_play()   # reached the end -> pause
+
+    def refresh(self, *_):
+        step = self.slider.value()
+        self.step_label.setText(f"Step {step} / {self.slider.maximum()}")
+        self.weather_label.setText(self._weather_text(step))
+
+        self.grid.set_view(self.active_var, step, self.net_check.isChecked())
+
+        if self.active_var:
+            lo, hi = self.model.value_range(self.active_var)
+            self.legend.set_heatmap(self.grid.heat_cmap(self.active_var), lo, hi,
+                                    self.active_var.capitalize())
+        else:
+            self.legend.set_categories()
+
+        steps = range(self.model.n_steps)
+        var = self.graph_var
+        self.top_graph.set_data(
+            f"{var.capitalize()} - aggregate over all squares", steps,
+            {f"{var} ({AGGREGATE_FUNC.__name__})": self.model.aggregate_series(var)},
+            var.capitalize(), marker_x=step)
+        self.bottom_graph.set_data(
+            "Aggregate energy supply", steps,
+            {"energy supply": self.model.supply_series()},
+            "Energy supply", marker_x=step)
+
+
+# =============================================================================
+
+def run(state, records, PG, attributeTable, edgeAttributeTable,
+        supplyHistory, weatherHistory, temperature):
+    """Entry point called from main.py (runGUI). Blocks until the window closes."""
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = MainWindow(SimulationModel(state, records, PG, attributeTable,
+                                        edgeAttributeTable, supplyHistory,
+                                        weatherHistory, temperature))
+    window.show()
+    return app.exec()
