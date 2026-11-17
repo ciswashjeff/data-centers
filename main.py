@@ -39,6 +39,7 @@ print(PG)
 print(list(PG.edges(data=True)))
 print(list(PG.nodes(data=True)))
 
+
 print(attributeTable)
 print(edgeAttributeTable)
 
@@ -53,12 +54,14 @@ SIMULATION
 """
 steps = 10
 currState = "Clear"
+importance = ['suburban', 'urban', 'datacenter']
 
 for i in range(steps):
     currState = func.nextWeatherState(currState)
     powerInfo = func.calculateNodePower(PG, attributeTable)
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
-        func.resolveShortage(PG, powerInfo)
+        func.blackout(PG, importance)
+        func.calculateNodePower(PG, attributeTable)
 
 """
 

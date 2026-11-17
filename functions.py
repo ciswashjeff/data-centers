@@ -44,8 +44,11 @@ def calculateNodePower(PG, attributeTable):
 
         # Look up supply and demand values
         # Returns 0 if the type is not found
-        supply = attributeTable.at[nodeType, 'baseSupply']
-        demand = attributeTable.at[nodeType, 'baseDemand']
+        if PG.nodes[node]["status"] == "online":
+            supply = attributeTable.at[nodeType, 'baseSupply']
+            demand = attributeTable.at[nodeType, 'baseDemand']
+        else:
+            supply, demand = 0
 
         # Store results for this node
         nodePower[node] = {
@@ -65,3 +68,12 @@ def nextWeatherState(currState):
     nextState = np.random.choice(len(currRow), p=currRow)
 
     return MKWeather.keys()[nextState]
+    
+def blackout(PG, importance):
+	rankedList = []
+	
+	for i in importance:
+		nodeList = [n for n, attr in PG.nodes(data=True) if attr.get("type") == i and attr.get("status") == "online"]
+		rankedList.extend(rng.shuffle(nodelist))
+	
+	PG.nodes[rankedList[0]]['status'] = "offline"
