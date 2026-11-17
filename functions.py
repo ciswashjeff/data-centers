@@ -93,6 +93,7 @@ def nextAvgWindSpeed(currAvgSpeed):
 
     return np.round(random.uniform(weatherGen.windCategories[categBeforeNewCateg] + 1, weatherGen.windCategories[nextWindCateg]), 2)
 
+# Initializes the markov chains for the climate at a certain zipcode in the US during a given time period in the yyyy-mm-dd format.
 def initializeWeatherClimate(zipCode, startDate, endDate):
     weatherGen.genMKChain_Weather(zipCode, startDate, endDate)
     weatherGen.genMKChain_Wind(zipCode, startDate, endDate)

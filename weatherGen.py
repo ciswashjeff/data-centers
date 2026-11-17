@@ -32,6 +32,17 @@ windCategories = {
     "Hurricane" : 118
 }
 
+tempCategories = {
+    "Extreme" : -10,
+    "Freezing" : 0,
+    "Cold" : 10,
+    "Cool": 17,
+    "Mild" : 24,
+    "Warm" : 30,
+    "Hot" : 37,
+    "Extreme Heat" : 38
+}
+
 weatherCodesList = list(weatherCodes.keys())
 windCategoriesList = list(windCategories.keys())
 
@@ -143,10 +154,10 @@ def genMKChain_Weather(zipCode, startDate, endDate):
             if (len(currArray) != 0): # Avoid divide by zero error
                 calcChance = next_state_occur / len(currArray)
 
-            print("Chance of going from", state, "to", next_state + ": " + str(calcChance))
+            # print("Chance of going from", state, "to", next_state + ": " + str(calcChance))
             markov_df.at[state, next_state] = calcChance
 
-    print(markov_df)
+    # print(markov_df)
 
     markov_df.to_csv("markov_chains/markov_chain_weather.csv")
 
@@ -187,12 +198,53 @@ def genMKChain_Wind(zipCode, startDate, endDate):
             if (len(currArray) != 0): # Avoid divide by zero error
                 calcChance = next_state_occur / len(currArray)
 
-            print("Chance of going from", state, "to", next_state + ": " + str(calcChance))
+            # print("Chance of going from", state, "to", next_state + ": " + str(calcChance))
             markov_df.at[state, next_state] = calcChance
 
-    print(markov_df)
+    # print(markov_df)
 
     markov_df.to_csv("markov_chains/markov_chain_wind.csv")
+
+def genMKChain_Temp(zipCode, startDate, endDate):
+    data = getWeatherData(zipCode, startDate, endDate)
+    
+    data_dict = {}
+    for categ in tempCategories:
+        data_dict[categ] = []
+
+    for i in range(0, len(data) - 1):
+        windCateg = getWindCateg(data["wind_speed_10m_mean"][i])
+
+        data_dict[windCateg].append(data["wind_speed_10m_mean"][i + 1])
+
+
+    # Each index represents the current state while each column represents the next state
+    # The chance to go from one state to the next is represented by going from the index to the column
+
+    states = windCategories.keys()
+    markov_df = pd.DataFrame(index=states, columns=states)
+
+
+    for state in states:
+        for next_state in states:
+            currArray = data_dict[state]
+
+            next_state_occur = 0 # Number of times the next_state occurs in the current array
+
+            for i in currArray:
+                if getWindCateg(i) == next_state: next_state_occur += 1
+
+            calcChance = 0 # The calculated chance of switching from the current state to the next state
+            if (len(currArray) != 0): # Avoid divide by zero error
+                calcChance = next_state_occur / len(currArray)
+
+            # print("Chance of going from", state, "to", next_state + ": " + str(calcChance))
+            markov_df.at[state, next_state] = calcChance
+
+    # print(markov_df)
+
+    markov_df.to_csv("markov_chains/markov_chain_wind.csv")
+
 
 # Takes an input of the current weather state as well as temperature (C) of the simulation and returns
 # a new weather state that is randomly selected using the markov_chain_weather
@@ -208,13 +260,21 @@ def nextWeatherState(currState, temperature):
 
     return nextState
 
-# Takes a wind speed in km/h and returns what category it falls in given by the windCateg dictionary.
+# Takes a wind speed in km/h and returns what category it falls in given by the windCategories dictionary.
 def getWindCateg(windSpeed):
     for categ in windCategories:
         if (windSpeed <= windCategories[categ]):
             return categ
 
     return "Hurricane"
+
+# Takes the temperature in celsius and returns what category it falls in given by the tempCategories dictionary.
+def getTempCateg(temp):
+    for categ in tempCategories:
+        if (temp <= tempCategories[categ]):
+            return categ
+
+    return "Extreme Heat"
 
 def nextAvgWindSpeed(currAvgSpeed):
     MKWind = pd.read_csv("markov_chains/markov_chain_wind.csv", index_col=0)
