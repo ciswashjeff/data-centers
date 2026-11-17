@@ -5,6 +5,8 @@ import matplotlib.pyplot as plt
 import matplotlib.animation as ani
 import networkx as nx
 import functions as func
+import gui 
+
 
 """
 INITIALIZATION
@@ -51,17 +53,34 @@ print(powerInfo['supply'].agg('sum') >= powerInfo['demand'].agg('sum'))
 """
 SIMULATION
 """
-"""
+
 steps = 10
 currState = "Clear"
 importance = ['suburban', 'urban', 'datacenter']
+supplyHistory = []   # total power supply at each step
+weatherHistory = []  # weather state (currState) at each step
 
+
+testTemp = 75
 for i in range(steps):
-    currState = func.nextWeatherState(currState)
+    currState = func.nextWeatherState(currState, testTemp)
     powerInfo = func.calculateNodePower(PG, attributeTable)
+    
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
         func.blackout(PG, importance)
         func.calculateNodePower(PG, attributeTable)
+    
+    supplyHistory.append(powerInfo['supply'].agg('sum'))
+    weatherHistory.append(currState)
 
-"""
+def runGUI():
+    gui.run(state=state,
+            records=records,
+            PG=PG,
+            attributeTable=attributeTable,
+            edgeAttributeTable=edgeAttributeTable,
+            supplyHistory=supplyHistory,
+            weatherHistory=weatherHistory,
+            temperature=testTemp)
 
+runGUI()
