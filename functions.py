@@ -4,6 +4,7 @@ import random
 import matplotlib.pyplot as plt
 import matplotlib.animation as ani
 import networkx as nx
+import weatherGen
 
 def loadInitialState(filename):
     state = []
@@ -61,13 +62,35 @@ def calculateNodePower(PG, attributeTable):
 
     return nodePower
     
-def nextWeatherState(currState):
-    MKWeather = pd.read_csv("weatherData/markov_chains/markov_chain_weather.csv", index_col=0)
+def nextWeatherState(currState, temperature):
+    MKWeather = pd.read_csv("markov_chains/markov_chain_weather.csv", index_col=0)
     currRow = MKWeather.loc[currState].to_list()
 
-    nextState = np.random.choice(len(currRow), p=currRow)
+    nextStateIndex = np.random.choice(len(currRow), p=currRow)
+    nextState = MKWeather.keys()[nextStateIndex]
 
-    return MKWeather.keys()[nextState]
+    if (nextState == "Snowing" and temperature > 10): return "Raining"
+
+    return nextState
+
+def nextAvgWindSpeed(currAvgSpeed):
+    MKWind = pd.read_csv("markov_chains/markov_chain_wind.csv", index_col=0)
+    currWindCateg = weatherGen.getWindCateg(currAvgSpeed)
+    currRow = MKWind.loc[currWindCateg].to_list()
+
+    nextWindCategIndex = np.random.choice(len(currRow), p=currRow)
+    nextWindCateg = weatherGen.windCategoriesList[nextWindCategIndex]
+    print("next: " + nextWindCateg)
+
+    if (nextWindCateg == "Calm"): return random.uniform(0, 1)
+
+    categBeforeNewCateg = weatherGen.windCategoriesList[weatherGen.windCategoriesList.index(nextWindCateg) - 1]
+
+    return np.round(random.uniform(weatherGen.windCategories[categBeforeNewCateg] + 1, weatherGen.windCategories[nextWindCateg]), 2)
+
+def initializeWeatherClimate(zipCode, startDate, endDate):
+    weatherGen.genMKChain_Weather(zipCode, startDate, endDate)
+    weatherGen.genMKChain_Wind(zipCode, startDate, endDate)
     
 def blackout(PG, importance):
 	rankedList = []
