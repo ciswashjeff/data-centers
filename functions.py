@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import matplotlib.animation as ani
 import networkx as nx
 import weatherGen
+import numexpr as ne
 
 def loadInitialState(filename):
     state = []
@@ -30,7 +31,7 @@ def loadPowerGrid(edgelist, nodelist):
 
     return PG
     
-def calculateNodePower(PG, attributeTable):
+def calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind, currState):
     """
     Calculate supply and demand for every node in the graph.
     """
@@ -46,8 +47,12 @@ def calculateNodePower(PG, attributeTable):
         # Look up supply and demand values
         # Returns 0 if the type is not found
         if PG.nodes[node]["status"] == "online":
-            supply = attributeTable.at[nodeType, 'baseSupply'] * ne.evaluate(ambientAttributeTable.at[nodeType, 'temp']) * ne.evaluate(ambientAttributeTable.at[nodeType, 'wind']) * weatherAttributeTable.at[nodeType, currState]
-            demand = attributeTable.at[nodeType, 'baseDemand'] * ne.evaluate(ambientAttributeTable.at[nodeType, 'temp']) * ne.evaluate(ambientAttributeTable.at[nodeType, 'wind']) * weatherAttributeTable.at[nodeType, currState]
+            if nodeType in ['solar','wind','hydroelectric','nuclear','thermal']:
+                supply = attributeTable.at[nodeType, 'baseSupply'] * ne.evaluate(ambientMultiplierTable.at[nodeType, 'temp']) * ne.evaluate(ambientMultiplierTable.at[nodeType, 'wind']) * weatherMultiplierTable.at[nodeType, currState]
+                demand = attributeTable.at[nodeType, 'baseDemand'] * ne.evaluate(ambientMultiplierTable.at[nodeType, 'temp']) * ne.evaluate(ambientMultiplierTable.at[nodeType, 'wind']) * weatherMultiplierTable.at[nodeType, currState]
+            else:
+                supply = attributeTable.at[nodeType, 'baseSupply']
+                demand = attributeTable.at[nodeType, 'baseDemand']
         else:
             supply, demand = 0
 

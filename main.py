@@ -36,11 +36,11 @@ PG = func.loadPowerGrid('sample-data/sample_edgelist.csv', 'sample-data/sample_n
 attributeTable = pd.read_csv("sample-data/attributeTable.tsv", sep='\t').set_index('nodeType')
 edgeAttributeTable = pd.read_csv("sample-data/edgeAttributeTable.tsv", sep='\t').set_index('edgeType')
 
-ambientAttributeTable = pd.read_csv("sample-data/ambientAttributeTable.csv")
-weatherAttributeTable = pd.read_csv("sample-data/weatherAttributeTable.csv")
+ambientMultiplierTable = pd.read_csv("sample-data/ambientMultiplierTable.csv").set_index('type')
+weatherMultiplierTable = pd.read_csv("sample-data/weatherMultiplierTable.csv").set_index('type')
 
 # test outputs
-'''
+
 print(PG)
 print(list(PG.edges(data=True)))
 print(list(PG.nodes(data=True)))
@@ -48,11 +48,8 @@ print(list(PG.nodes(data=True)))
 
 print(attributeTable)
 print(edgeAttributeTable)
-
-powerInfo = func.calculateNodePower(PG, attributeTable)
-print(powerInfo)
-print(powerInfo['supply'].agg('sum') >= powerInfo['demand'].agg('sum'))
-'''
+print(ambientMultiplierTable)
+print(weatherMultiplierTable)
 
 """
 SIMULATION
@@ -66,15 +63,15 @@ importance = ['suburban', 'urban', 'datacenter']
 supplyHistory = []   # total power supply at each step
 weatherHistory = []  # weather state (currState) at each step
 
+print(func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind, currState))
 
-testTemp = 75
 for i in range(steps):
-    currState = func.nextWeatherState(currState, testTemp)
-    powerInfo = func.calculateNodePower(PG, attributeTable)
+    currState = func.nextWeatherState(currState, temp)
+    powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind, currState)
     
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
         func.blackout(PG, importance)
-        func.calculateNodePower(PG, attributeTable)
+        func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind)
     
     supplyHistory.append(powerInfo['supply'].agg('sum'))
     weatherHistory.append(currState)
@@ -87,6 +84,6 @@ def runGUI():
             edgeAttributeTable=edgeAttributeTable,
             supplyHistory=supplyHistory,
             weatherHistory=weatherHistory,
-            temperature=testTemp)
+            temperature=temp)
 
 runGUI()
