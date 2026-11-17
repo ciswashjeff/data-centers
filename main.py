@@ -57,21 +57,24 @@ SIMULATION
 
 steps = 10
 temp = 25
-wind = 5
 currState = "Clear"
+currAvgSpeed = 5
 importance = ['suburban', 'urban', 'datacenter']
 supplyHistory = []   # total power supply at each step
 weatherHistory = []  # weather state (currState) at each step
 
-print(func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind, currState))
+func.initializeWeatherClimate('15301', '2024-01-01', '2025-01-01')
+
+print(func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState))
 
 for i in range(steps):
     currState = func.nextWeatherState(currState, temp)
-    powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind, currState)
+    currAvgSpeed = func.nextAvgWindSpeed(currAvgSpeed)
+    powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
     
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
         func.blackout(PG, importance)
-        func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind)
+        func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed)
     
     supplyHistory.append(powerInfo['supply'].agg('sum'))
     weatherHistory.append(currState)
