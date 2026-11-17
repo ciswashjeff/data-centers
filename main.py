@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import matplotlib.animation as ani
 import networkx as nx
 import functions as func
+import numexpr as ne
 import gui 
 
 
@@ -35,6 +36,9 @@ PG = func.loadPowerGrid('sample-data/sample_edgelist.csv', 'sample-data/sample_n
 attributeTable = pd.read_csv("sample-data/attributeTable.tsv", sep='\t').set_index('nodeType')
 edgeAttributeTable = pd.read_csv("sample-data/edgeAttributeTable.tsv", sep='\t').set_index('edgeType')
 
+ambientAttributeTable = pd.read_csv("sample-data/ambientAttributeTable.csv")
+weatherAttributeTable = pd.read_csv("sample-data/weatherAttributeTable.csv")
+
 # test outputs
 '''
 print(PG)
@@ -55,6 +59,8 @@ SIMULATION
 """
 
 steps = 10
+temp = 25
+wind = 5
 currState = "Clear"
 importance = ['suburban', 'urban', 'datacenter']
 supplyHistory = []   # total power supply at each step

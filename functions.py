@@ -46,8 +46,8 @@ def calculateNodePower(PG, attributeTable):
         # Look up supply and demand values
         # Returns 0 if the type is not found
         if PG.nodes[node]["status"] == "online":
-            supply = attributeTable.at[nodeType, 'baseSupply']
-            demand = attributeTable.at[nodeType, 'baseDemand']
+            supply = attributeTable.at[nodeType, 'baseSupply'] * ne.evaluate(ambientAttributeTable.at[nodeType, 'temp']) * ne.evaluate(ambientAttributeTable.at[nodeType, 'wind']) * weatherAttributeTable.at[nodeType, currState]
+            demand = attributeTable.at[nodeType, 'baseDemand'] * ne.evaluate(ambientAttributeTable.at[nodeType, 'temp']) * ne.evaluate(ambientAttributeTable.at[nodeType, 'wind']) * weatherAttributeTable.at[nodeType, currState]
         else:
             supply, demand = 0
 
