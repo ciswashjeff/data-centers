@@ -33,7 +33,7 @@ windCategories = {
 }
 
 tempCategories = {
-    "Extreme" : -10,
+    "Extreme Cold" : -10,
     "Freezing" : 0,
     "Cold" : 10,
     "Cool": 17,
@@ -45,6 +45,7 @@ tempCategories = {
 
 weatherCodesList = list(weatherCodes.keys())
 windCategoriesList = list(windCategories.keys())
+tempCategoriesList = list(tempCategories.keys())
 
 
 def getWeatherData(zip_code, start_date, end_date):
@@ -121,6 +122,8 @@ def getWeatherData(zip_code, start_date, end_date):
 #   startTime, endTime: start and end date of data collection given as a string in yyyy-mm-dd format
 def genMKChain_Weather(zipCode, startDate, endDate):
     data = getWeatherData(zipCode, startDate, endDate)
+
+    # print(data)
 
     data_dict = {"Clear": [], "Raining": [], "Storm": [], "Snowing": [], "Hail": []}
 
@@ -213,15 +216,15 @@ def genMKChain_Temp(zipCode, startDate, endDate):
         data_dict[categ] = []
 
     for i in range(0, len(data) - 1):
-        windCateg = getWindCateg(data["wind_speed_10m_mean"][i])
+        tempCateg = getTempCateg(data["temperature_2m_mean"][i])
 
-        data_dict[windCateg].append(data["wind_speed_10m_mean"][i + 1])
+        data_dict[tempCateg].append(data["temperature_2m_mean"][i + 1])
 
 
     # Each index represents the current state while each column represents the next state
     # The chance to go from one state to the next is represented by going from the index to the column
 
-    states = windCategories.keys()
+    states = tempCategories.keys()
     markov_df = pd.DataFrame(index=states, columns=states)
 
 
@@ -232,7 +235,7 @@ def genMKChain_Temp(zipCode, startDate, endDate):
             next_state_occur = 0 # Number of times the next_state occurs in the current array
 
             for i in currArray:
-                if getWindCateg(i) == next_state: next_state_occur += 1
+                if getTempCateg(i) == next_state: next_state_occur += 1
 
             calcChance = 0 # The calculated chance of switching from the current state to the next state
             if (len(currArray) != 0): # Avoid divide by zero error
@@ -243,22 +246,7 @@ def genMKChain_Temp(zipCode, startDate, endDate):
 
     # print(markov_df)
 
-    markov_df.to_csv("markov_chains/markov_chain_wind.csv")
-
-
-# Takes an input of the current weather state as well as temperature (C) of the simulation and returns
-# a new weather state that is randomly selected using the markov_chain_weather
-# probabilities.
-def nextWeatherState(currState, temperature):
-    MKWeather = pd.read_csv("markov_chains/markov_chain_weather.csv", index_col=0)
-    currRow = MKWeather.loc[currState].to_list()
-
-    nextStateIndex = np.random.choice(len(currRow), p=currRow)
-    nextState = MKWeather.keys()[nextStateIndex]
-
-    if (nextState == "Snowing" and temperature > 10): return "Raining"
-
-    return nextState
+    markov_df.to_csv("markov_chains/markov_chain_temp.csv")
 
 # Takes a wind speed in km/h and returns what category it falls in given by the windCategories dictionary.
 def getWindCateg(windSpeed):
@@ -275,23 +263,4 @@ def getTempCateg(temp):
             return categ
 
     return "Extreme Heat"
-
-def nextAvgWindSpeed(currAvgSpeed):
-    MKWind = pd.read_csv("markov_chains/markov_chain_wind.csv", index_col=0)
-    currWindCateg = getWindCateg(currAvgSpeed)
-    currRow = MKWind.loc[currWindCateg].to_list()
-
-    nextWindCategIndex = np.random.choice(len(currRow), p=currRow)
-    nextWindCateg = windCategoriesList[nextWindCategIndex]
-
-    if (nextWindCateg == "Calm"): return random.uniform(0, 1)
-
-    categBeforeNewCateg = windCategoriesList[windCategoriesList.index(nextWindCateg) - 1]
-
-    return np.round(random.uniform(windCategories[categBeforeNewCateg] + 1, windCategories[nextWindCateg]), 2)
-
-# Initializes the markov chains for the climate at a certain zipcode in the US during a given time period in the yyyy-mm-dd format.
-def initializeWeatherClimate(zipCode, startDate, endDate):
-    genMKChain_Weather(zipCode, startDate, endDate)
-    genMKChain_Wind(zipCode, startDate, endDate)
 
