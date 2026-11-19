@@ -51,6 +51,20 @@ print(edgeAttributeTable)
 print(ambientMultiplierTable)
 print(weatherMultiplierTable)
 
+# Data loading function
+def add_to_records(array, index):
+    """
+    Store each value of a 2D array in records under the cordinatekey (row, col) at 
+    position of the index parameter in that key's list.
+    """
+    for (row, col), value in np.ndenumerate(array):
+        lst = records.setdefault((row, col), [])
+        # Pad the list with None if it's not long enough yet
+        if len(lst) <= index:
+            lst.extend([None] * (index + 1 - len(lst)))
+        lst[index] = value
+    return records
+
 """
 SIMULATION
 """

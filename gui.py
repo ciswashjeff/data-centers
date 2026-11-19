@@ -236,21 +236,26 @@ class GridView(FigureCanvas):
         m, ax = self.model, self.ax
         ax.clear()
 
+        n = m.size
+        edges = np.arange(-0.5, n)  # CHANGED: exact cell boundaries for pcolormesh
+        # CHANGED: grid lines are now each cell's own border (black), drawn at sub-pixel
+        # accuracy; the old ax.grid() lines were snapped to pixels and some vanished.
+        mesh_kw = dict(edgecolors="black", linewidth=1.0, antialiased=True)
+
         if self.var is None:
             data = np.ma.masked_where(m.state_array < 0, m.state_array)
-            ax.imshow(data, cmap=self.base_cmap, vmin=0, vmax=2, interpolation="nearest")
+            ax.pcolormesh(edges, edges, data, cmap=self.base_cmap, vmin=0, vmax=2, **mesh_kw)
         else:
             data = np.ma.masked_invalid(m.values_at(self.var, self.step))
             lo, hi = m.value_range(self.var)
             if lo == hi:
                 hi = lo + 1
-            ax.imshow(data, cmap=self.heat_cmap(self.var), vmin=lo, vmax=hi,
-                      interpolation="nearest")
+            ax.pcolormesh(edges, edges, data, cmap=self.heat_cmap(self.var),
+                          vmin=lo, vmax=hi, **mesh_kw)
 
-        n = m.size
-        ax.set_xticks(np.arange(-0.5, n, 1), minor=True)
-        ax.set_yticks(np.arange(-0.5, n, 1), minor=True)
-        ax.grid(which="minor", color="white", linewidth=0.6)
+        ax.set_xlim(-0.5, n - 0.5)  # CHANGED: pcolormesh doesn't set these like imshow did
+        ax.set_ylim(n - 0.5, -0.5)  # row 0 at the top, matching the network overlay
+        ax.set_aspect("equal")
         ax.tick_params(which="both", length=0, labelbottom=False, labelleft=False)
 
         if self.show_network:
