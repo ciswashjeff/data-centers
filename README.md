@@ -30,3 +30,5 @@ python main.py
 ```
 
 ## Authors and acknowledgment
+<a href=https://github.com/JuliaPotter2006>Julia Potter</a>
+**guys can you link your github profiles here**
