@@ -1,11 +1,11 @@
-nodeType	baseSupply	baseDemand	ratedCapacity
-solar	100	0	0
-wind	150	0	0
-hydroelectric	550	0	0
-nuclear	1000	0	0
-thermal	750	0	0
-datacenter	0	400	0
-tsub	0	0	
-dsub	0	0	
-urban	0	250	0
-suburban	0	100	0
+nodeType	baseSupply	baseDemand
+solar	1000000	0
+wind	250000	0
+hydroelectric	22000000	0
+nuclear	1.00E+09	0
+thermal	900000	0
+datacenter	0	1000000
+tsub	0	0
+dsub	0	0
+urban	0	15000000
+suburban	0	7500000
