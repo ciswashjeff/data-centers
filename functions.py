@@ -57,7 +57,8 @@ def calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultip
                 supply = attributeTable.at[nodeType, 'baseSupply']
                 demand = attributeTable.at[nodeType, 'baseDemand']
         else:
-            supply, demand = 0
+            supply = 0
+            demand = 0
 
         # Store results for this node
         nodePower[node] = {
@@ -233,6 +234,6 @@ def blackout(PG, importance):
 	
 	for i in importance:
 		nodeList = [n for n, attr in PG.nodes(data=True) if attr.get("type") == i and attr.get("status") == "online"]
-		rankedList.extend(rng.shuffle(nodelist))
-	
+		if nodeList:
+			rankedList.extend(random.sample(nodeList, len(nodeList)))
 	PG.nodes[rankedList[0]]['status'] = "offline"

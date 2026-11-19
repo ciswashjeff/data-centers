@@ -88,7 +88,7 @@ for i in range(steps):
     
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
         func.blackout(PG, importance)
-        func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed)
+        func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
     
     supplyHistory.append(powerInfo['supply'].agg('sum'))
     weatherHistory.append(currState)
