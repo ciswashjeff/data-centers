@@ -111,9 +111,6 @@ def nextAvgTemp(currTemp):
 
     return np.round(random.uniform(weatherGen.tempCategories[categBeforeNewCateg] + 1, weatherGen.tempCategories[nextTempCateg]), 2)
 
-# Takes an input of the current weather state as well as temperature (C) of the simulation and returns
-# a new weather state that is randomly selected using the markov_chain_weather
-# probabilities.
 def nextWeatherState(currState, temperature):
     """
     Gets the weather for tomorrow using today's weather and temperature based on a markov chain calculated from the current climate data.
