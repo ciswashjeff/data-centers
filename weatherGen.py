@@ -90,10 +90,7 @@ def getWeatherData(zip_code, start_date, end_date):
         "daily": [
             "weather_code",
             "temperature_2m_mean",
-            "temperature_2m_max",
-            "temperature_2m_min",
             "wind_speed_10m_mean",
-            "wind_speed_10m_max",
         ],
 
         "timezone": "America/New_York",
