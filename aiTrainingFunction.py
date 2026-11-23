@@ -1,240 +1,94 @@
-import networkx as nx
 import random
 
+# GPU counts based on data center size.
+GPU_SIZES = {
+    "small": 1024,
+    "medium": 8192,
+    "large": 16384
+}
 
-# --------------------------------------------------
-# 1. Find the datacenter and its connected power grid
-# --------------------------------------------------
-
-def get_connected_generators(PG):
-    # Identify all datacenter nodes in the power grid.
-    datacenter_nodes = [
-        node for node, data in PG.nodes(data=True)
-        if data.get("Type") == "datacenter"
-    ]
-
-    # Check that the graph contains a datacenter.
-    if not datacenter_nodes:
-        raise ValueError("No datacenter node found.")
-
-    # Use the first datacenter found in the graph.
-    datacenter = datacenter_nodes[0]
-
-    # Find all nodes in the same connected component.
-    connected_nodes = nx.node_connected_component(PG, datacenter)
-
-    # Return the connected nodes.
-    return connected_nodes
+# Fixed GPU count for the default (medium) version.
+N_GPU = 8192
 
 
-# --------------------------------------------------
-# 2. Calculate available generator capacities
-# --------------------------------------------------
+def aitraining_sized(PG, node_id, day, training_runs=(1, 5), training_hours=1):
+    """Uses the node's 'Size' attribute (small/medium/large, default medium)."""
 
-def get_generator_capacities(PG, connected_nodes):
+    # Data center assumptions.
+    gpu_power = 0.700
+    utilization = 0.80
+    pue = 1.54
 
-    # Define the maximum capacity and availability of each generator type.
-    generator_data = {
-        "solar":   {"capacity": 100, "availability": 0.234},
-        "wind":    {"capacity": 150, "availability": 0.343},
-        "hydro":   {"capacity": 100, "availability": 0.345},
-        "nuclear": {"capacity": 500, "availability": 0.923},
-        "thermal": {"capacity": 400, "availability": 0.87}
-    }
+    data = PG.nodes[node_id]
 
-    generators = []
+    # Only data centers train AI models.
+    if data.get("Type") != "datacenter":
+        return None
 
-    # Check each connected node and calculate its available capacity.
-    for node in connected_nodes:
-        generator_type = PG.nodes[node].get("Type")
+    # Determine data center size.
+    size = str(data.get("Size", "medium")).lower()
+    if size not in GPU_SIZES:
+        raise ValueError(f"Unknown data center size: {size}")
+    n_gpu = GPU_SIZES[size]
 
-        if generator_type in generator_data:
+    # Randomly determine how many times training occurs.
+    runs = random.randint(*training_runs)
+    operating_hours = runs * training_hours
 
-            capacity = generator_data[generator_type]["capacity"]
-            availability = generator_data[generator_type]["availability"]
-
-            # Adjust the maximum capacity based on generator availability.
-            available_capacity = capacity * availability
-
-            generators.append({
-                "type": generator_type,
-                "capacity": available_capacity
-            })
-
-    return generators
-
-
-# --------------------------------------------------
-# 3. Calculate datacenter electricity consumption
-# --------------------------------------------------
-
-def calculate_datacenter_energy(n_gpu=16384):
-
-    # Estimate the total power required by all GPUs in MW.
-    gpu_power = n_gpu * 1275 / 1_000_000
-
-    # Account for cooling and other facility electricity using PUE.
-    pue = 1.36
-
-    # Estimate the average percentage of GPU power being used.
-    load_factor = 0.80
-
-    # Calculate the datacenter's average power demand in MW.
-    datacenter_power = gpu_power * pue * load_factor
-
-    # Convert average power demand into daily energy consumption.
-    daily_energy = datacenter_power * 24
-
-    return datacenter_power, daily_energy
-
-
-# --------------------------------------------------
-# 4. Calculate background electricity demand
-# --------------------------------------------------
-
-def calculate_background_demand(generators):
-
-    # Calculate the total available capacity of connected generators.
-    total_capacity = sum(
-        generator["capacity"] for generator in generators
+    # Electricity consumption in MWh.
+    energy_mwh = (
+        n_gpu * gpu_power * utilization
+        * operating_hours * pue / 1000
     )
 
-    # Estimate that other electricity users consume 60% of this capacity.
-    background_demand = total_capacity * 0.60
+    # CO2 emissions using this node's emission rate.
+    co2_rate = data.get("CO2_rate", 0.437)
+    co2_emissions = energy_mwh * co2_rate
 
-    # Add daily variation to represent changes in electricity demand.
-    background_demand *= random.uniform(0.9, 1.1)
-
-    return background_demand
-
-
-# --------------------------------------------------
-# 5. Calculate emissions from electricity generation
-# --------------------------------------------------
-
-def calculate_emissions(generation, generator_type):
-
-    # Define the emissions produced by each generator type in kg CO2e/MWh.
-    emission_factors = {
-        "solar": 48,
-        "wind": 11,
-        "hydro": 24,
-        "nuclear": 12,
-        "thermal": 490
-    }
-
-    # Convert the generator's power output from MW into daily MWh.
-    generation_energy = generation * 24
-
-    # Estimate emissions using the generator's emission factor.
-    emissions = generation_energy * emission_factors[generator_type]
-
-    return generation_energy, emissions
-
-
-# --------------------------------------------------
-# 6. Dispatch generators to meet electricity demand
-# --------------------------------------------------
-
-def dispatch_generators(generators, total_demand):
-
-    # Define the order in which generators are used to meet demand.
-    merit_order = ["wind", "solar", "hydro", "nuclear", "thermal"]
-
-    total_generation = 0
-    total_emissions = 0
-
-    # Keep track of the electricity demand that has not been met.
-    remaining_demand = total_demand
-
-    # Use each generator type according to the defined merit order.
-    for generator_type in merit_order:
-
-        for generator in generators:
-
-            if generator["type"] == generator_type:
-
-                # Limit generation to the available capacity or remaining demand.
-                generation = min(
-                    generator["capacity"],
-                    remaining_demand
-                )
-
-                # Calculate the energy generated and resulting emissions.
-                generation_energy, emissions = calculate_emissions(
-                    generation, generator_type
-                )
-
-                total_generation += generation_energy
-                total_emissions += emissions
-
-                # Subtract the generated power from the remaining demand.
-                remaining_demand -= generation
-
-        # Stop dispatching generators once demand has been met.
-        if remaining_demand <= 0:
-            break
-
-    return total_generation, total_emissions, remaining_demand
-
-
-# --------------------------------------------------
-# 7. Account for transmission losses
-# --------------------------------------------------
-
-def calculate_transmission_losses(daily_energy):
-
-    # Define the assumed percentage of electricity lost during transmission.
-    transmission_loss = 0.0487
-
-    # Increase the required energy to account for electricity lost in transit.
-    energy_with_losses = daily_energy / (1 - transmission_loss)
-
-    return energy_with_losses
-
-
-# --------------------------------------------------
-# 8. Simulate one day of datacenter operation
-# --------------------------------------------------
-
-def simulate_training_run(PG, day, n_gpu=16384):
-
-    # Identify the power grid connected to the datacenter.
-    connected_nodes = get_connected_generators(PG)
-
-    # Calculate the available capacity of each connected generator.
-    generators = get_generator_capacities(PG, connected_nodes)
-
-    # Calculate the datacenter's average power demand and daily energy use.
-    datacenter_power, daily_energy = calculate_datacenter_energy(n_gpu)
-
-    # Estimate the electricity demand from other users on the grid.
-    background_demand = calculate_background_demand(generators)
-
-    # Combine the datacenter's demand with the background demand.
-    total_demand = background_demand + datacenter_power
-
-    # Dispatch generators and calculate total generation and emissions.
-    total_generation, total_emissions, remaining_demand = (
-        dispatch_generators(generators, total_demand)
-    )
-
-    # Account for electricity lost during transmission.
-    energy_with_losses = calculate_transmission_losses(daily_energy)
-
-    # Return the results for the simulated day.
     return {
+        "node": node_id,
         "day": day,
-        "energy_MWh": daily_energy,
-        "energy_with_losses_MWh": energy_with_losses,
-        "generation_MWh": total_generation,
-        "emissions_kg": total_emissions,
-        "unmet_demand_MW": remaining_demand
+        "size": size,
+        "gpu_count": n_gpu,
+        "training_runs": runs,
+        "energy_mwh": energy_mwh,
+        "co2_emissions_tonnes": co2_emissions
     }
 
 
-    results = []
+def aitraining_default(PG, node_id, day, training_runs=(1, 5), training_hours=1):
+    """Ignores size; every data center is medium (8,192 GPUs)."""
 
-    for day in range(1, 31):
-        daily_results = simulate_training_run(PG, day)
-        results.append(daily_results)
+    # Data center assumptions.
+    gpu_power = 0.700
+    utilization = 0.80
+    pue = 1.54
+
+    data = PG.nodes[node_id]
+
+    # Only data centers train AI models.
+    if data.get("Type") != "datacenter":
+        return None
+
+    # Randomly determine how many times training occurs.
+    runs = random.randint(*training_runs)
+    operating_hours = runs * training_hours
+
+    # Electricity consumption in MWh.
+    energy_mwh = (
+        N_GPU * gpu_power * utilization
+        * operating_hours * pue / 1000
+    )
+
+    # CO2 emissions using this node's emission rate.
+    co2_rate = data.get("CO2_rate", 0.437)
+    co2_emissions = energy_mwh * co2_rate
+
+    return {
+        "node": node_id,
+        "day": day,
+        "gpu_count": N_GPU,
+        "training_runs": runs,
+        "energy_mwh": energy_mwh,
+        "co2_emissions_tonnes": co2_emissions
+    }
