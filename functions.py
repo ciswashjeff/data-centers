@@ -242,6 +242,7 @@ def initializeWeatherClimate(zipCode, startDate, endDate):
     weatherGen.genMKChain_Weather(zipCode, startDate, endDate)
     weatherGen.genMKChain_Wind(zipCode, startDate, endDate)
     weatherGen.genMKChain_Temp(zipCode, startDate, endDate)
+    weatherGen.genMKChain_WindDir(zipCode, startDate, endDate)
 
     climateData = weatherGen.getWeatherData(zipCode, startDate, endDate)
 
