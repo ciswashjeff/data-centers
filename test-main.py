@@ -9,93 +9,56 @@ import functions as func
 import numexpr as ne
 import gui
 
-from math import ceil, floor
-from enviro_Grid_generator_from_census import MILE_IN_METERS, read_county
+# --------------------------------------------------
+# 1. Load EnviroGrid
+# --------------------------------------------------
 
-
-"""
-INITIALIZATION
-"""
-
-# Load EnviroGrid
 grid_file = (
     "EnviroGrid samples/Washington County 125/"
     "suburban&urban/0_3_mile_A_minus1_flipped.csv"
 )
 
 state = func.loadInitialState(grid_file)
+
+# Get the number of rows and columns in the grid
 grid_rows, grid_cols = np.asarray(state).shape[:2]
 
-# Initialize EnviroGrid records
+# --------------------------------------------------
+# 2. Initialize simulation records
+# --------------------------------------------------
+
 records = {}
 
 for row in range(grid_rows):
     for column in range(grid_cols):
         records[(row, column)] = []
 
-# Power edge types
 edgeType = {"ehv": [], "hv": [], "p": []}
 
-
-"""
-LOAD POWER GRID
-"""
+# --------------------------------------------------
+# 3. Load Power Grid
+# --------------------------------------------------
 
 PG = func.loadPowerGrid(
     'sample-data/sample_edgelist.csv',
     'sample-data/sample_nodelist.csv'
 )
 
+# --------------------------------------------------
+# 4. Add Substations
+# --------------------------------------------------
 
-"""
-PREPARE COUNTY GRID INFORMATION FOR SUBSTATIONS
-"""
+# IMPORTANT:
+# These values must match the original EnviroGrid generator.
+# Do not guess these values.
 
-# Washington County, Pennsylvania
-county_code = "125"
-
-# EnviroGrid cell width: 0.3 miles
-side_miles = 0.3
-cell_m = side_miles * MILE_IN_METERS
-
-# Read Washington County census geography
-blocks = read_county(county_code)
-
-# Get county boundaries
-xmin, ymin, xmax, ymax = blocks.total_bounds
-
-# Calculate grid origin
-left = floor(xmin / cell_m) * cell_m
-bottom = floor(ymin / cell_m) * cell_m
-
-# Calculate expected grid dimensions
-rows = ceil((ymax - bottom) / cell_m)
-cols = ceil((xmax - left) / cell_m)
-
-# Information required by add_substations_to_grid()
 county = {
-    "shape": (rows, cols),
+    "shape": (grid_rows, grid_cols),
     "left": left,
     "bottom": bottom,
     "cell_m": cell_m,
-    "side_miles": side_miles,
-    "crs": blocks.crs
+    "crs": "EPSG:5070"
 }
-
-# Check whether the calculated grid dimensions match EnviroGrid
-if (rows, cols) != (grid_rows, grid_cols):
-    raise ValueError(
-        f"Grid dimensions do not match!\n"
-        f"County grid: {(rows, cols)}\n"
-        f"EnviroGrid: {(grid_rows, grid_cols)}\n"
-        "Check the grid origin, resolution, and county boundaries "
-        "before adding substations."
-    )
-
-
-"""
-ADD SUBSTATIONS TO POWER GRID
-"""
 
 substations = func.add_substations_to_grid(
     county,
@@ -104,25 +67,18 @@ substations = func.add_substations_to_grid(
     seed=42
 )
 
-print(f"\nAdded {len(substations)} substations to the power grid.")
+print(f"Added {len(substations)} substations.")
 
-# Display added substations
-for node_id in substations:
-    print(node_id, PG.nodes[node_id])
-
-
-"""
-LOAD ATTRIBUTE TABLES
-"""
+# --------------------------------------------------
+# 5. Load Simulation Attribute Tables
+# --------------------------------------------------
 
 attributeTable = pd.read_csv(
-    "sample-data/attributeTable.tsv",
-    sep='\t'
+    "sample-data/attributeTable.tsv", sep='\t'
 ).set_index('nodeType')
 
 edgeAttributeTable = pd.read_csv(
-    "sample-data/edgeAttributeTable.tsv",
-    sep='\t'
+    "sample-data/edgeAttributeTable.tsv", sep='\t'
 ).set_index('edgeType')
 
 ambientMultiplierTable = pd.read_csv(
@@ -133,47 +89,14 @@ weatherMultiplierTable = pd.read_csv(
     "sample-data/weatherMultiplierTable.csv"
 ).set_index('type')
 
-
-"""
-TEST OUTPUTS
-"""
-
-print("\nPower Grid:")
-print(PG)
-
-print("\nPower Grid Edges:")
-print(list(PG.edges(data=True)))
-
-print("\nPower Grid Nodes:")
-print(list(PG.nodes(data=True)))
-
-print("\nAttribute Table:")
-print(attributeTable)
-
-print("\nEdge Attribute Table:")
-print(edgeAttributeTable)
-
-print("\nAmbient Multiplier Table:")
-print(ambientMultiplierTable)
-
-print("\nWeather Multiplier Table:")
-print(weatherMultiplierTable)
-
-
-"""
-DATA RECORDING FUNCTION
-"""
+# --------------------------------------------------
+# 6. Helper Function for Recording Grid Data
+# --------------------------------------------------
 
 def add_to_records(array, index):
-    """
-    Store each value of a 2D array in records under its
-    corresponding (row, column) coordinate.
-    """
-
     for (row, col), value in np.ndenumerate(array):
         lst = records.setdefault((row, col), [])
 
-        # Pad the list with None if needed
         if len(lst) <= index:
             lst.extend([None] * (index + 1 - len(lst)))
 
@@ -181,10 +104,9 @@ def add_to_records(array, index):
 
     return records
 
-
-"""
-SIMULATION
-"""
+# --------------------------------------------------
+# 7. Simulation Settings
+# --------------------------------------------------
 
 steps = 10
 temp = 25
@@ -196,31 +118,35 @@ importance = ['suburban', 'urban', 'datacenter']
 supplyHistory = []
 weatherHistory = []
 
+# --------------------------------------------------
+# 8. Initialize Weather
+# --------------------------------------------------
+
 func.initializeWeatherClimate(
     '15301',
     '2024-01-01',
     '2025-01-01'
 )
 
-print(
-    func.calculateNodePower(
-        PG,
-        attributeTable,
-        ambientMultiplierTable,
-        weatherMultiplierTable,
-        temp,
-        currAvgSpeed,
-        currState
-    )
-)
+print(func.calculateNodePower(
+    PG,
+    attributeTable,
+    ambientMultiplierTable,
+    weatherMultiplierTable,
+    temp,
+    currAvgSpeed,
+    currState
+))
+
+# --------------------------------------------------
+# 9. Run Simulation
+# --------------------------------------------------
 
 for i in range(steps):
 
-    # Update weather and wind
     currState = func.nextWeatherState(currState, temp)
     currAvgSpeed = func.nextAvgWindSpeed(currAvgSpeed)
 
-    # Calculate power supply and demand
     powerInfo = func.calculateNodePower(
         PG,
         attributeTable,
@@ -231,12 +157,10 @@ for i in range(steps):
         currState
     )
 
-    # Check whether a blackout is needed
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
 
         func.blackout(PG, importance)
 
-        # Recalculate power after blackout
         powerInfo = func.calculateNodePower(
             PG,
             attributeTable,
@@ -247,17 +171,14 @@ for i in range(steps):
             currState
         )
 
-    # Save simulation results
     supplyHistory.append(powerInfo['supply'].agg('sum'))
     weatherHistory.append(currState)
 
-
-"""
-RUN GUI
-"""
+# --------------------------------------------------
+# 10. Run GUI
+# --------------------------------------------------
 
 def runGUI():
-
     gui.run(
         state=state,
         records=records,
@@ -268,6 +189,5 @@ def runGUI():
         weatherHistory=weatherHistory,
         temperature=temp
     )
-
 
 runGUI()
