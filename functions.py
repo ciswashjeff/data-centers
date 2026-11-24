@@ -6,7 +6,7 @@ import matplotlib.animation as ani
 import networkx as nx
 import weatherGen
 import os
-# import numexpr as ne
+import numexpr as ne
 
 climateData = None
 
