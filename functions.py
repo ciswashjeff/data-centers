@@ -6,7 +6,7 @@ import matplotlib.animation as ani
 import networkx as nx
 import weatherGen
 import os
-import numexpr as ne
+# import numexpr as ne
 
 climateData = None
 
@@ -184,13 +184,13 @@ def nextAvgWindSpeed(currAvgSpeed):
 
 def nextWindDir(currWindDir):
     """
-    Gets the dominate wind direction for tomorrow using today's dominate wind direction based on a markov chain calculated from the current climate data.
+    Gets the dominate wind direction for the next hour using the current hour's dominate wind direction based on a markov chain calculated from the current climate data.
 
     Args:
         currWindDir (string): One of the cardinal or ordinal directions as a string.
 
     Returns:
-        string: The dominate wind direction for tomorrow.
+        string: The dominate wind direction for the current hour.
     
     """
 

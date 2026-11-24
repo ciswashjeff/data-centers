@@ -91,7 +91,10 @@ def getWeatherData(zip_code, start_date, end_date):
             "weather_code",
             "temperature_2m_mean",
             "wind_speed_10m_mean",
-            "wind_direction_10m_dominant"
+        ],
+
+        "hourly": [
+            "wind_direction_10m"
         ],
 
         "timezone": "America/New_York",
@@ -110,6 +113,67 @@ def getWeatherData(zip_code, start_date, end_date):
 
     # Step 3: Convert results into DataFrame
     df = pd.DataFrame(weather_data["daily"])
+
+    return df
+
+def getWeatherData_hourly(zip_code, start_date, end_date):
+    # Step 1: Convert ZIP code into coordinates
+    geo_url = "https://geocoding-api.open-meteo.com/v1/search"
+
+    geo_params = {
+        "name": zip_code,
+        "count": 10,
+        "language": "en",
+        "format": "json"
+    }
+
+    geo_response = requests.get(geo_url, params=geo_params)
+    geo_response.raise_for_status()
+
+    locations = geo_response.json().get("results", [])
+
+    location = next(
+        (loc for loc in locations
+            if loc.get("country_code") == "US"
+            and zip_code in loc.get("postcodes", [])),
+        None
+    )
+
+    if location is None:
+        raise ValueError("ZIP code not found")
+
+    latitude = location["latitude"]
+    longitude = location["longitude"]
+
+    # Step 2: Retrieve daily historical weather
+    weather_url = "https://archive-api.open-meteo.com/v1/archive"
+
+    weather_params = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "start_date": start_date,
+        "end_date": end_date,
+
+        "hourly": [
+            "wind_direction_10m"
+        ],
+
+        "timezone": "America/New_York",
+        "temperature_unit": "celsius",
+        "wind_speed_unit": "kmh"
+    }
+
+    weather_response = requests.get(
+        weather_url,
+        params=weather_params
+    )
+
+    weather_response.raise_for_status()
+
+    weather_data = weather_response.json()
+
+    # Step 3: Convert results into DataFrame
+    df = pd.DataFrame(weather_data["hourly"])
 
     return df
 
@@ -207,8 +271,8 @@ def genMKChain_Wind(zipCode, startDate, endDate):
     markov_df.to_csv("markov_chains/markov_chain_wind.csv")
 
 def genMKChain_WindDir(zipCode, startDate, endDate):
-    data = getWeatherData(zipCode, startDate, endDate)
-    windDirectionData = [getWindDir(x) for x in data["wind_direction_10m_dominant"].to_list()]
+    data = getWeatherData_hourly(zipCode, startDate, endDate)
+    windDirectionData = [getWindDir(x) for x in data["wind_direction_10m"].to_list()]
 
     data_dict = {}
     for dir in ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]:
@@ -310,3 +374,5 @@ def getWindDir(degrees):
 
     for i in range(45, 361 - 45, 45):
         if (degrees >= i - 22.5 and degrees <= i + 22.5): return directions[int(i / 45)]
+
+genMKChain_WindDir("15301", "2024-01-02", "2025-12-31")
