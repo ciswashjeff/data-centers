@@ -23,7 +23,7 @@ records = {}
 edgeType = {"ehv":[], "hv":[], "p":[]}
 
 # load in EnviroGrid
-state = func.loadInitialState("sample-data/sample-EnviroGrid.csv")
+state = func.loadInitialState("EnviroGrid samples/Washington County 125/suburban&urban/0_3_mile_A_minus1_flipped.csv")
 size = len(state)
 
 #Initialize EnviroGrid records dictionary values
