@@ -6,3 +6,4 @@ numexpr
 PyQt6
 requests
 scipy
+geopandas
