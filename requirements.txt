@@ -4,3 +4,5 @@ matplotlib
 networkx
 numexpr
 PyQt6
+requests
+scipy
