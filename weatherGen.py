@@ -91,6 +91,7 @@ def getWeatherData(zip_code, start_date, end_date):
             "weather_code",
             "temperature_2m_mean",
             "wind_speed_10m_mean",
+            "wind_direction_10m_dominant"
         ],
 
         "timezone": "America/New_York",
@@ -205,6 +206,45 @@ def genMKChain_Wind(zipCode, startDate, endDate):
 
     markov_df.to_csv("markov_chains/markov_chain_wind.csv")
 
+def genMKChain_WindDir(zipCode, startDate, endDate):
+    data = getWeatherData(zipCode, startDate, endDate)
+    windDirectionData = [getWindDir(x) for x in data["wind_direction_10m_dominant"].to_list()]
+
+    data_dict = {}
+    for dir in ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]:
+        data_dict[dir] = []
+
+    for i in range(0, len(windDirectionData) - 1):
+        data_dict[windDirectionData[i]].append(windDirectionData[i + 1])
+
+    # Each index represents the current state while each column represents the next state
+    # The chance to go from one state to the next is represented by going from the index to the column
+
+    states = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    markov_df = pd.DataFrame(index=states, columns=states)
+
+
+    for state in states:
+        for next_state in states:
+            currArray = data_dict[state]
+
+            next_state_occur = 0 # Number of times the next_state occurs in the current array
+
+            for i in currArray:
+                if i == next_state: next_state_occur += 1
+
+            calcChance = 0 # The calculated chance of switching from the current state to the next state
+            if (len(currArray) != 0): # Avoid divide by zero error
+                calcChance = next_state_occur / len(currArray)
+
+            # print("Chance of going from", state, "to", next_state + ": " + str(calcChance))
+            markov_df.at[state, next_state] = calcChance
+
+    # print(markov_df)
+
+    markov_df.to_csv("markov_chains/markov_chain_windDir.csv")
+
+
 def genMKChain_Temp(zipCode, startDate, endDate):
     data = getWeatherData(zipCode, startDate, endDate)
     
@@ -261,3 +301,12 @@ def getTempCateg(temp):
 
     return "Extreme Heat"
 
+# Returns the wind direction as a cardinal direction given the wind direction in degrees
+# This assumes North is 0/365 degrees, each cardinal direction is given by 45 degree intervals.
+def getWindDir(degrees):
+    directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+
+    if ((degrees >= 360 - 22.5 and degrees <= 360) or (degrees >= 0 and degrees <= 22.5)): return "N"
+
+    for i in range(45, 361 - 45, 45):
+        if (degrees >= i - 22.5 and degrees <= i + 22.5): return directions[int(i / 45)]

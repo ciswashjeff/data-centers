@@ -182,6 +182,34 @@ def nextAvgWindSpeed(currAvgSpeed):
 
     return np.round(random.uniform(weatherGen.windCategories[categBeforeNewCateg] + 1, weatherGen.windCategories[nextWindCateg]), 2)
 
+def nextWindDir(currWindDir):
+    """
+    Gets the dominate wind direction for tomorrow using today's dominate wind direction based on a markov chain calculated from the current climate data.
+
+    Args:
+        currWindDir (string): One of the cardinal or ordinal directions as a string.
+
+    Returns:
+        string: The dominate wind direction for tomorrow.
+    
+    """
+
+    MKWindDir = pd.read_csv("markov_chains/markov_chain_windDir.csv", index_col=0)
+    currRow = MKWindDir.loc[currWindDir].to_list()
+
+    nextDir = None
+
+    # If the current row is all 0s because a switch from the current weather state to another state never occurred
+    # give a random weather type that is possible to occur in our climate
+    if (currRow.count(0) == len(currRow)):
+        possibleDirs = MKWindDir.loc[(MKWindDir != 0).any(axis=1)].index.to_list()
+        nextDir = np.random.choice(possibleDirs)
+
+    else:
+        nextDirIndex = np.random.choice(len(currRow), p=currRow)
+        nextDir = MKWindDir.keys()[nextDirIndex]
+
+    return nextDir
 
 def initializeWeatherClimate(zipCode, startDate, endDate):
     """
