@@ -7,5 +7,5 @@ thermal	900000	0
 datacenter	0	1000000
 tsub	0	0
 dsub	0	0
-urban	0	15000000
-suburban	0	7500000
+urban	0	5000000
+suburban	0	2500000
