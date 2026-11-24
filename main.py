@@ -8,6 +8,9 @@ import functions as func
 import numexpr as ne
 import gui 
 
+import waterPollutionSim as wps
+#import airPollutionSim as aps
+#import heatPollutionSim as hps
 
 """
 INITIALIZATION
@@ -17,7 +20,7 @@ INITIALIZATION
 state = []
 
 #Add a list to track number of living cells per step
-records = {}
+#records = {}
 
 #Power edge types
 edgeType = {"ehv":[], "hv":[], "p":[]}
@@ -27,9 +30,9 @@ state = func.loadInitialState("EnviroGrid samples/Washington County 125/suburban
 size = len(state)
 
 #Initialize EnviroGrid records dictionary values
-for row in range(size):
-    for column in range(size):
-        records[(row, column)] = []
+#for row in range(size):
+    #for column in range(size):
+        #records[(row, column)] = []
         
 # Read in PowerGrid nodelist/edgelist and attribute table
 PG = func.loadPowerGrid('sample-data/sample_edgelist.csv', 'sample-data/sample_nodelist.csv')
@@ -52,6 +55,7 @@ print(ambientMultiplierTable)
 print(weatherMultiplierTable)
 
 # Data loading function
+'''
 def add_to_records(array, index):
     """
     Store each value of a 2D array in records under the cordinatekey (row, col) at 
@@ -64,38 +68,70 @@ def add_to_records(array, index):
             lst.extend([None] * (index + 1 - len(lst)))
         lst[index] = value
     return records
-
+'''
 """
 SIMULATION
 """
 
 steps = 10
-temp = 25
+temp = 20
 currState = "Clear"
 currAvgSpeed = 5
 importance = ['suburban', 'urban', 'datacenter']
 supplyHistory = []   # total power supply at each step
 weatherHistory = []  # weather state (currState) at each step
+tempHistory = []  # temp at each step
+
+# ADDED (GUI): one list per heat map type; entry [step] is a 2D array (same shape as `state`).
+# Fill these with your simulation outputs, e.g. waterHeatMaps = calculateWaterHeatMaps(PG, powerInfo, steps)
+airHeatMaps = []
+heatHeatMaps = []
+waterHeatMaps = []
 
 func.initializeWeatherClimate('15301', '2024-01-01', '2025-01-01')
 
 print(func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState))
 
 for i in range(steps):
+    temp = func.nextAvgTemp(temp)
     currState = func.nextWeatherState(currState, temp)
     currAvgSpeed = func.nextAvgWindSpeed(currAvgSpeed)
     powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
     
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
         func.blackout(PG, importance)
-        func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
+        powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
     
     supplyHistory.append(powerInfo['supply'].agg('sum'))
     weatherHistory.append(currState)
+    tempHistory.append(temp)
+
+
+"""
+Run the water pollution simulation (waterPollutionSim.py, same directory).
+
+PG         power grid (networkx graph), as returned by func.loadPowerGrid
+powerInfo  node -> power (MW), as returned by func.calculateNodePower
+steps      number of days to simulate (one step = one day)
+
+Returns waterHeatMaps: a list of `steps` 2D arrays of contaminant
+concentration (mg/L), one per step.
+"""
+# FIXED: pass the grid main.py already loaded, so the water maps are guaranteed
+# to have the same shape/orientation as the grid the GUI draws.
+waterHeatMaps = wps.runWaterPollutionSim(PG, powerInfo, steps, grid=state)
+
+# quick check that the maps contain something
+_w = waterHeatMaps[-1]
+print(f"[water] last day: {np.isfinite(_w).sum()} non-land cells, "
+      f"max {np.nanmax(_w):.3g} mg/L, cells > 0: {(_w > 0).sum()}")
+
 
 def runGUI():
     gui.run(state=state,
-            records=records,
+            airHeatMaps=airHeatMaps,      # CHANGED: replaces records=records
+            heatHeatMaps=heatHeatMaps,
+            waterHeatMaps=waterHeatMaps,
             PG=PG,
             attributeTable=attributeTable,
             edgeAttributeTable=edgeAttributeTable,

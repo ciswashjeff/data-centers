@@ -11,7 +11,7 @@ Everything data-related goes through SimulationModel, which wraps the objects
 built in main.py (state, records, PG, attributeTable, ...). This file does NOT
 load any data itself and does not import main.py; main.py calls gui.run(...)
 after the simulation has finished (see runGUI() in main.py).
-Until per-cell air/heat/water values are appended to `records`, the heatmap
+Until the air/heat/water heat map lists are filled, the heatmap
 and the top graph show "No data yet".
 """
 
@@ -28,7 +28,7 @@ import networkx as nx
 import matplotlib.patheffects as pe  # (no matplotlib.use(): we embed the Qt canvas directly, leaving main.py's pyplot backend alone)
 from matplotlib import colormaps
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.colors import ListedColormap, to_hex
+from matplotlib.colors import ListedColormap, LogNorm, Normalize, to_hex
 from matplotlib.figure import Figure
 
 from PyQt6.QtCore import Qt, QPointF, QRect, QTimer, QVariantAnimation
@@ -64,6 +64,10 @@ NO_DATA_COLOR = "#BDBDBD"    # value -1 (and missing heatmap data)
 
 # --- one colorblind-safe sequential colormap per tab ---
 HEATMAP_CMAPS = {"air": "cividis", "heat": "inferno", "water": "YlGnBu"}
+# Tabs drawn on a log colour scale (values spanning many orders of magnitude).
+# LOG_DECADES = how many powers of ten below the maximum are still coloured.
+HEATMAP_LOG = {"water": True}
+LOG_DECADES = 6
 
 # --- network styling ---
 NODE_TYPE_ATTR = "Type"          # node attribute (see nx.get_node_attributes(PG, "Type"))
@@ -95,20 +99,23 @@ class SimulationModel:
     dicts are referenced, not copied, so data appended later stays visible
     (call window.reload_data() afterwards).
 
-    records contract (to be filled by the simulation in main.py):
-        records[(row, column)] -> list indexed by step, each entry a dict
-        {"air": float, "heat": float, "water": float}
+    Heat map contract (CHANGED: replaces the old per-cell `records` dict):
+        airHeatMaps, heatHeatMaps, waterHeatMaps -> one list each; entry [step]
+        is a 2D array (rows x cols, same shape as `state`) of values at that step.
     supply_history[step]  -> total energy supply at that step
     weather_history[step] -> weather state string at that step
     """
 
-    def __init__(self, state, records, PG, attributeTable, edgeAttributeTable,
+    def __init__(self, state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG,
+                 attributeTable, edgeAttributeTable,
                  supplyHistory, weatherHistory, temperature):
         self.state = state
         self.size = len(state)
         self.state_array = np.array(state, dtype=float)
+        self.rows, self.cols = self.state_array.shape   # CHANGED: grid may be non-square
 
-        self.records = records
+        # CHANGED: heat maps come from three lists of 2D arrays, keyed by tab name
+        self.heat_maps = {"air": airHeatMaps, "heat": heatHeatMaps, "water": waterHeatMaps}
         self.supply_history = supplyHistory
         self.weather_history = weatherHistory
         self.temperature = temperature
@@ -131,29 +138,26 @@ class SimulationModel:
     # ---- steps ----
     @property
     def n_steps(self):
-        observed = max((len(v) for v in self.records.values()), default=0)
+        observed = max((len(v) for v in self.heat_maps.values() if v is not None), default=0)  # CHANGED
         observed = max(observed, len(self.supply_history))
         return max(observed, 1)
 
     def invalidate_cache(self):
-        """Call after records / supply_history change."""
+        """Call after the heat map lists / supply_history change."""
         self._agg_cache.clear()
         self._range_cache.clear()
 
     # ---- grid values ----
-    def _cell_value(self, rc, var, step):
-        history = self.records.get(rc, [])
-        if step < len(history) and isinstance(history[step], dict):
-            return history[step].get(var, np.nan)
-        return np.nan
-
     def values_at(self, var, step):
-        """size x size array of `var` at `step`; NaN where no data or state == -1."""
-        out = np.full((self.size, self.size), np.nan)
-        for r in range(self.size):
-            for c in range(self.size):
-                if self.state_array[r, c] >= 0:
-                    out[r, c] = self._cell_value((r, c), var, step)
+        """rows x cols array of `var` at `step`; NaN where no data or state == -1."""
+        out = np.full((self.rows, self.cols), np.nan)
+        maps = self.heat_maps.get(var)
+        if maps is not None and step < len(maps) and maps[step] is not None:  # CHANGED
+            arr = np.asarray(maps[step], dtype=float)
+            if arr.shape != out.shape:
+                raise ValueError(f"{var} heat map at step {step} has shape {arr.shape}, "
+                                 f"expected {out.shape} (same as the EnviroGrid)")
+            out = np.where(self.state_array >= 0, arr, np.nan)
         return out
 
     def aggregate_series(self, var):
@@ -167,16 +171,32 @@ class SimulationModel:
         return self._agg_cache[var]
 
     def value_range(self, var):
-        """(min, max) of `var` across all steps, for a stable heatmap scale."""
+        """(min, max) of `var` across all steps, for a stable heatmap scale.
+        For log-scaled tabs, min is the smallest positive value (floored at
+        max / 10**LOG_DECADES)."""
         if var not in self._range_cache:
+            log = HEATMAP_LOG.get(var, False)
             lo, hi = np.inf, -np.inf
             for step in range(self.n_steps):
                 vals = self.values_at(var, step)
+                if log:
+                    vals = np.where(vals > 0, vals, np.nan)
                 if np.isfinite(vals).any():
                     lo = min(lo, np.nanmin(vals))
                     hi = max(hi, np.nanmax(vals))
-            self._range_cache[var] = (lo, hi) if lo <= hi else (0.0, 1.0)
+            if lo > hi:
+                lo, hi = (0.1, 1.0) if log else (0.0, 1.0)
+            if log:
+                lo = max(lo, hi / 10 ** LOG_DECADES)
+            self._range_cache[var] = (lo, hi)
         return self._range_cache[var]
+
+    def norm(self, var):
+        """Colour normalisation for a heatmap tab (log or linear)."""
+        lo, hi = self.value_range(var)
+        if HEATMAP_LOG.get(var, False):
+            return LogNorm(vmin=lo, vmax=hi if hi > lo else lo * 10, clip=True)
+        return Normalize(vmin=lo, vmax=hi if hi > lo else lo + 1)
 
     def supply_series(self):
         out = np.full(self.n_steps, np.nan)
@@ -236,25 +256,28 @@ class GridView(FigureCanvas):
         m, ax = self.model, self.ax
         ax.clear()
 
-        n = m.size
-        edges = np.arange(-0.5, n)  # CHANGED: exact cell boundaries for pcolormesh
+        rows, cols = m.rows, m.cols   # CHANGED: separate row / column counts
+        x_edges = np.arange(-0.5, cols)   # cols + 1 cell boundaries
+        y_edges = np.arange(-0.5, rows)   # rows + 1 cell boundaries
         # CHANGED: grid lines are now each cell's own border (black), drawn at sub-pixel
         # accuracy; the old ax.grid() lines were snapped to pixels and some vanished.
         mesh_kw = dict(edgecolors="black", linewidth=1.0, antialiased=True)
 
         if self.var is None:
             data = np.ma.masked_where(m.state_array < 0, m.state_array)
-            ax.pcolormesh(edges, edges, data, cmap=self.base_cmap, vmin=0, vmax=2, **mesh_kw)
+            ax.pcolormesh(x_edges, y_edges, data, cmap=self.base_cmap, vmin=0, vmax=2, **mesh_kw)
         else:
-            data = np.ma.masked_invalid(m.values_at(self.var, self.step))
-            lo, hi = m.value_range(self.var)
-            if lo == hi:
-                hi = lo + 1
-            ax.pcolormesh(edges, edges, data, cmap=self.heat_cmap(self.var),
-                          vmin=lo, vmax=hi, **mesh_kw)
+            vals = m.values_at(self.var, self.step)
+            if HEATMAP_LOG.get(self.var, False):
+                lo, _ = m.value_range(self.var)
+                # water cells with ~no pollution get the lowest colour (not grey)
+                vals = np.where(np.isfinite(vals), np.maximum(vals, lo), np.nan)
+            data = np.ma.masked_invalid(vals)
+            ax.pcolormesh(x_edges, y_edges, data, cmap=self.heat_cmap(self.var),
+                          norm=m.norm(self.var), **mesh_kw)
 
-        ax.set_xlim(-0.5, n - 0.5)  # CHANGED: pcolormesh doesn't set these like imshow did
-        ax.set_ylim(n - 0.5, -0.5)  # row 0 at the top, matching the network overlay
+        ax.set_xlim(-0.5, cols - 0.5)  # CHANGED
+        ax.set_ylim(rows - 0.5, -0.5)  # row 0 at the top, matching the network overlay
         ax.set_aspect("equal")
         ax.tick_params(which="both", length=0, labelbottom=False, labelleft=False)
 
@@ -279,8 +302,8 @@ class GridView(FigureCanvas):
             marker, color = self.model.node_styles[t]
             ax.scatter([n[1] for n in nodes], [n[0] for n in nodes], marker=marker,
                        s=170, c=color, edgecolors="white", linewidths=1.2, zorder=3)
-        ax.set_xlim(-0.5, self.model.size - 0.5)
-        ax.set_ylim(self.model.size - 0.5, -0.5)
+        ax.set_xlim(-0.5, self.model.cols - 0.5)   # CHANGED
+        ax.set_ylim(self.model.rows - 0.5, -0.5)   # CHANGED
 
 
 # =============================================================================
@@ -582,7 +605,7 @@ class MainWindow(QMainWindow):
         return "   ".join(parts)
 
     def reload_data(self):
-        """Call after the simulation has filled records / supply_history."""
+        """Call after the simulation has filled the heat map lists / supply_history."""
         self.model.invalidate_cache()
         self.slider.setRange(0, self.model.n_steps - 1)
         self.refresh()
@@ -631,8 +654,10 @@ class MainWindow(QMainWindow):
 
         if self.active_var:
             lo, hi = self.model.value_range(self.active_var)
-            self.legend.set_heatmap(self.grid.heat_cmap(self.active_var), lo, hi,
-                                    self.active_var.capitalize())
+            label = self.active_var.capitalize()
+            if HEATMAP_LOG.get(self.active_var, False):
+                label += " (log scale)"
+            self.legend.set_heatmap(self.grid.heat_cmap(self.active_var), lo, hi, label)
         else:
             self.legend.set_categories()
 
@@ -650,11 +675,11 @@ class MainWindow(QMainWindow):
 
 # =============================================================================
 
-def run(state, records, PG, attributeTable, edgeAttributeTable,
+def run(state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG, attributeTable, edgeAttributeTable,
         supplyHistory, weatherHistory, temperature):
     """Entry point called from main.py (runGUI). Blocks until the window closes."""
     app = QApplication.instance() or QApplication(sys.argv)
-    window = MainWindow(SimulationModel(state, records, PG, attributeTable,
+    window = MainWindow(SimulationModel(state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG, attributeTable,
                                         edgeAttributeTable, supplyHistory,
                                         weatherHistory, temperature))
     window.show()
