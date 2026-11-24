@@ -1,294 +1,349 @@
-"""Washington County continuous-emission air pollution (one Python file).
+"""Hourly emission/transport, daily EnviroGrid history and visualization.
 
-Put beside your existing power_plant_locations.py, functions.py, and
- enviro_Grid_generator_from_census.py; run from the project root:
+history[day][row][col] is modeled CO2 tonnes per cell (daily mean of
+hour-end masses by default; choose daily_output="end" for midnight snapshots).
+Existing Gaussian puffs persist even when outside the county.
 
-    python air_pollution_simulation.py
-
-Uses YOUR pre-existing functions (not copies):
-    get_county_power_plants(county_code="125", side_miles=0.3,
-                            operating_only=False)
-    functions.nextWindDir(today_direction)
-    functions.nextAvgWindSpeed(today_speed_km_h)
-
-The output is a list of 2D Python lists:
-    history[day_index][row][col] = relative air-pollution index
-
-Mathematical basis (not a calibrated atmospheric air-quality prediction):
-    John M. Stockie, "The Mathematics of Atmospheric Dispersion Modeling",
-    SIAM Review 53(2), 2011, https://doi.org/10.1137/10080991X
-
-    dC/dt + div(u*C) = div(K*grad(C)) + S - lambda*C
-
-Here u comes from wind speed and direction, K is an ASSUMED horizontal eddy
- diffusivity, S injects new emissions continuously while plants operate, and
- lambda represents removal. The Gaussian spreading width increases as
- sigma(t)^2 = sigma_initial^2 + 2*K*t. We use a simplified 2D horizontal
- advection-diffusion model, not Stockie's full 3D Gaussian plume model.
-
-Important limitations:
-- Plant capacity (MW) is NOT a measured emission rate. All emission multipliers
-  are illustrative until replaced by pollutant-specific factors.
-- Wind values are daily means, treated as constant within each simulated day.
-- A meteorological wind direction N means wind FROM north, so the plume moves S.
-- Unmodeled vertical mixing, atmospheric stability, terrain, stack height,
-  chemical reactions and deposition make physical predictions unreliable.
-- Pollution may cross the county border and leave the rectangular model grid;
-  the county boundary is a geographical overlay, NOT an artificial wall.
-
-Requires numpy, matplotlib, and your existing local GeoPandas GIS inputs.
-No SciPy import or installation is needed.
-No example data or CSV files are created.
+Default plant_mode="scenario" hypothetically operates listed fossil plants,
+including non-OP sites; missing fossil capacity uses an explicit assumed 25 MW.
+Use plant_mode="reported" for the original dataset OP-only filter. Neither is
+verified contemporary dispatch. Capacity factors determine stochastic baseline
+operating hours; additional AI demand is dispatched against spare fossil MW.
+Unmet local demand is not emitted locally. No on-site AI CO2 is assumed.
+Hourly wind direction uses the updated direction Markov chain; wind speed
+uses the daily mean speed chain. No SciPy or new input files required.
+CO2 is a tracer here, not calibrated air quality or ground-level exposure.
 """
-
 from math import ceil, cos, floor, pi, sin, sqrt
 from pathlib import Path
 
+import numpy as np
+import random
+import warnings
+import pandas as pd
+import geopandas as gpd
 import matplotlib.pyplot as plt
 from matplotlib.colors import PowerNorm
 from matplotlib.widgets import Slider
-import numpy as np
 
 import functions as project_functions
 from enviro_Grid_generator_from_census import MILE_IN_METERS, read_county
 from power_plant_locations import get_county_power_plants
 
 
-# Compass bearings are clockwise from north (as reported by weather stations).
 COMPASS_DIRECTIONS = {
-    "N": 0.0, "NNE": 22.5, "NE": 45.0, "ENE": 67.5,
-    "E": 90.0, "ESE": 112.5, "SE": 135.0, "SSE": 157.5,
-    "S": 180.0, "SSW": 202.5, "SW": 225.0, "WSW": 247.5,
-    "W": 270.0, "WNW": 292.5, "NW": 315.0, "NNW": 337.5,
+    "N": 0., "NNE": 22.5, "NE": 45., "ENE": 67.5,
+    "E": 90., "ESE": 112.5, "SE": 135., "SSE": 157.5,
+    "S": 180., "SSW": 202.5, "SW": 225., "WSW": 247.5,
+    "W": 270., "WNW": 292.5, "NW": 315., "NNW": 337.5,
 }
 
 
 def load_county(county_code="125", side_miles=0.3):
-    """Load ALL plants and the true county outline on the matching Census grid."""
+    """Find the county grid geometry and ALL county plants, including inactive."""
     if not np.isfinite(side_miles) or side_miles <= 0:
         raise ValueError("side_miles must be positive")
-
     county_code = str(county_code).zfill(3)
     blocks = read_county(county_code)
-    boundary = blocks.geometry.union_all()
     xmin, ymin, xmax, ymax = blocks.total_bounds
-    cell_m = side_miles * MILE_IN_METERS
+    cell_m = float(side_miles) * MILE_IN_METERS
     left = floor(xmin / cell_m) * cell_m
     bottom = floor(ymin / cell_m) * cell_m
-    rows = ceil((ymax - bottom) / cell_m)
-    cols = ceil((xmax - left) / cell_m)
+    rows = max(1, ceil((ymax - bottom) / cell_m))
+    cols = max(1, ceil((xmax - left) / cell_m))
 
-    # IMPORTANT: False keeps non-operating plants visible on the map;
-    # make_emissions_grid() independently checks status == "OP".
     plants = get_county_power_plants(
-        county_code=county_code,
-        side_miles=side_miles,
-        operating_only=False,
+        county_code=county_code, side_miles=side_miles, operating_only=False
     )
-    for p in plants:
-        r, c = int(p["row"]), int(p["col"])
+    for plant in plants:
+        r, c = int(plant["row"]), int(plant["col"])
         if not (0 <= r < rows and 0 <= c < cols):
-            raise ValueError(
-                f"{p.get('name')}: ({r}, {c}) outside county grid {(rows, cols)}; "
-                "check county code and grid resolution"
-            )
-
+            raise ValueError(f"Plant {plant['name']!r} at ({r}, {c}) outside grid")
     return {
-        "plants": plants, "boundary": boundary,
-        "shape": (rows, cols), "left": left, "bottom": bottom,
-        "cell_m": cell_m, "side_miles": side_miles,
+        "plants": plants, "shape": (rows, cols), "cell_m": cell_m,
+        "boundary": blocks.geometry.union_all(), "left": left, "bottom": bottom,
+        "side_miles": side_miles, "blocks": blocks,
     }
 
 
-def make_emissions_grid(plants, grid_shape, emission_per_mw=1.0,
-                        type_emission_factors=None):
-    """Daily emission-index input, summed for OP facilities in each cell.
+PLANT_TYPES = {
+    "coal": (0.488, 1.050),
+    "natural_gas_combined": (0.587, 0.437),
+    "natural_gas_turbine": (0.136, 0.437),
+    "oil": (0.105, 1.109),
+    "nuclear": (0.911, 0.0),
+    "hydro": (0.344, 0.0),
+    "wind": (0.338, 0.0),
+    "solar": (0.240, 0.0),
+    "biomass": (0.584, None),
+    "geothermal": (0.659, None),
+}
+GPU_SIZES = {"small": 1024, "medium": 8192, "large": 16384}
+DATA_CENTERS = "DataCenterProjectTrackingAllProjects.csv"
 
-    Each plant's relative daily source = capacity_mw * emission_per_mw *
-    type_emission_factors[TYPE]. None of these are measured emissions.
-    """
-    if not np.isfinite(emission_per_mw) or emission_per_mw < 0:
-        raise ValueError("emission_per_mw must be finite and nonnegative")
 
-    result = np.zeros(grid_shape, dtype=float)
-    factors = {} if type_emission_factors is None else type_emission_factors
+def classify_plant(value):
+    t = str(value).lower().replace("-", "_")
+    if t in PLANT_TYPES:
+        return t
+    if "natural gas" in t or "natural_gas" in t:
+        return "natural_gas_combined" if "combined" in t else "natural_gas_turbine"
+    for key, words in [("coal", ("coal",)), ("oil", ("petroleum", "oil")),
+                       ("nuclear", ("nuclear",)), ("hydro", ("hydro",)),
+                       ("wind", ("wind",)), ("solar", ("solar", "photovoltaic")),
+                       ("biomass", ("biomass", "wood", "landfill")),
+                       ("geothermal", ("geothermal",))]:
+        if any(word in t for word in words):
+            return key
+    return None
+
+
+def load_data_centers(county, permit_status=None, sizes=None):
+    sizes = sizes or {}
+    df = pd.read_csv(DATA_CENTERS)
+    for col in ("Longitude", "Latitude"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["Longitude", "Latitude", "ProjectID"])
+    df = df[df.Longitude.between(-180, 180) & df.Latitude.between(-90, 90)]
+    if permit_status is not None:
+        df = df[df.PermitStatus.astype(str).str.strip().str.lower() == permit_status.lower().strip()]
+    geo = gpd.GeoDataFrame(df, geometry=gpd.points_from_xy(df.Longitude, df.Latitude), crs="EPSG:4326")
+    geo = geo.to_crs(county["blocks"].crs)
+    geo = geo[geo.geometry.intersects(county["boundary"])].drop_duplicates("ProjectID")
+    centers = []
+    for _, d in geo.iterrows():
+        node = f"DC_{int(d.ProjectID)}"
+        r = floor((d.geometry.y - county["bottom"])/county["cell_m"])
+        c = floor((d.geometry.x - county["left"])/county["cell_m"])
+        if not (0 <= r < county["shape"][0] and 0 <= c < county["shape"][1]):
+            continue
+        size = str(sizes.get(node, "medium")).lower()
+        if size not in GPU_SIZES:
+            raise ValueError(f"Unknown size: {size}")
+        centers.append(dict(name=d.ProjectName, node=node, row=r, col=c,
+                            size=size, status=str(d.PermitStatus), Type="datacenter"))
+    return centers
+
+
+FOSSIL = {"coal", "oil", "natural_gas_combined", "natural_gas_turbine"}
+
+
+def hourly_training_demand(centers, rng, runs=(1, 5), hours=1, by_center=False):
+    """Schedule non-overlapping training sessions and return 24 hourly MWh."""
+    if not (len(runs) == 2 and all(isinstance(x, int) for x in runs)
+            and 0 <= runs[0] <= runs[1] and np.isfinite(hours)
+            and hours >= 0 and runs[1]*hours <= 24):
+        raise ValueError("Training must fit within one day")
+    demand = np.zeros(24)
+    profiles = {}
+    for center in centers:
+        profile = profiles[center["node"]] = np.zeros(24)
+        count = rng.randint(*runs)
+        if count == 0 or hours == 0:
+            continue
+        mw = GPU_SIZES[center["size"]]*0.700*0.80*1.54/1000
+        # Randomly distribute the free time between sessions. Sessions never
+        # overlap on the same GPU cluster; fractional hours are supported.
+        free = 24-count*hours
+        offsets = sorted(rng.uniform(0, free) for _ in range(count))
+        for i, offset in enumerate(offsets):
+            start = offset+i*hours
+            end = min(24, start+hours)
+            for h in range(int(start), min(24, ceil(end))):
+                profile[h] += mw*max(0, min(end, h+1)-max(start, h))
+        demand += profile
+    return (demand, profiles) if by_center else demand
+
+
+def prepare_plants(plants, plant_mode, plant_overrides, scenario_capacity_mw):
+    """Resolve status, fuel, capacity and emission rates once, before dispatch."""
+    if plant_mode not in ("scenario", "reported"):
+        raise ValueError("plant_mode must be 'scenario' or 'reported'")
+    if scenario_capacity_mw is not None and (not np.isfinite(scenario_capacity_mw) or scenario_capacity_mw <= 0):
+        raise ValueError("scenario_capacity_mw must be positive or None")
+    prepared = []
     for p in plants:
-        if str(p.get("status", "")).strip().upper() != "OP":
+        override = (plant_overrides or {}).get(p["name"], {})
+        kind = override.get("plant_type", classify_plant(p.get("type", "")))
+        cf, rate = PLANT_TYPES.get(kind, (None, None))
+        cf, rate = override.get("capacity_factor", cf), override.get("co2_rate", rate)
+        reported = str(p.get("status", "")).strip().upper() == "OP"
+        eligible = override.get("enabled", reported or (plant_mode == "scenario" and kind in FOSSIL))
+        if not eligible:
             continue
-        capacity = p.get("capacity_mw")
-        if capacity is None:
+        raw = override.get("capacity_mw", p.get("capacity_mw"))
+        cap = float(raw) if raw is not None else 0.0
+        assumed = False
+        if not np.isfinite(cap) or cap <= 0:
+            if plant_mode == "scenario" and kind in FOSSIL and scenario_capacity_mw is not None:
+                cap = float(scenario_capacity_mw)
+                assumed = True
+            else:
+                warnings.warn(f"No valid capacity for {p['name']}; excluded")
+                continue
+        if cf is None or rate is None:
+            warnings.warn(f"No known emission factors for {p['name']}; excluded (override if known)")
             continue
-        capacity = float(capacity)
-        if not np.isfinite(capacity) or capacity <= 0:
-            continue
-        ptype = str(p.get("type", ""))
-        factor = float(factors.get(ptype, 1.0))
-        if not np.isfinite(factor) or factor < 0:
-            raise ValueError(f"Invalid emission factor for plant type {ptype!r}")
-        r, c = int(p["row"]), int(p["col"])
-        result[r, c] += capacity * emission_per_mw * factor
-    return result
+        if not np.isfinite(cf) or not 0 <= cf <= 1 or not np.isfinite(rate) or rate < 0:
+            raise ValueError(f"Invalid factors for {p['name']}")
+        prepared.append({**p, "kind": kind, "capacity_mw": cap, "cf": cf,
+                         "rate": rate, "reported": reported, "assumed_capacity": assumed})
+    return prepared
+
+
+def baseline_schedule(plant, rng, hours_window):
+    """Random contiguous block of baseline operation, E[hours] = 24*CF
+    when all 24 hours are permitted. The daily capacity factor is an average,
+    not a guarantee of the same hours every day.
+    """
+    start, stop = hours_window
+    if not (isinstance(start, int) and isinstance(stop, int) and 0 <= start < stop <= 24):
+        raise ValueError("operating_hours values must be (start, stop), 0 <= start < stop <= 24")
+    expected = (stop-start)*plant["cf"]
+    n = floor(expected) + int(rng.random() < expected-floor(expected))
+    out = np.zeros(24)
+    if n:
+        first = rng.randint(start, stop-n)
+        out[first:first+n] = plant["capacity_mw"]
+    return out
+
+
+def hourly_dispatch(plants, shape, baseline, windows, hour, demand):
+    """One hour: baseline + incremental AI MWh, with no double counting.
+    Flexible fossil plants may be called outside baseline hours, but only
+    inside the allowed window. Instant ramping is a scenario assumption.
+    """
+    emissions = np.zeros(shape)
+    spare = []
+    for p, schedule, (start, stop) in zip(plants, baseline, windows):
+        base = schedule[hour]
+        spare.append(max(0, p["capacity_mw"]-base) if p["kind"] in FOSSIL and start <= hour < stop else 0.)
+    total = sum(spare)
+    served = min(float(demand), total)
+    running = []
+    for p, schedule, avail in zip(plants, baseline, spare):
+        generation = schedule[hour] + (served*avail/total if total else 0.)
+        if generation > 0:
+            running.append(p["name"])
+        emissions[int(p["row"]), int(p["col"])] += generation*p["rate"]
+    return emissions, float(demand)-served, running
 
 
 def wind_displacement_cells(wind_direction, wind_speed_km_h,
                             hours, cell_size_km, wind_direction_is_from=True):
-    """Return (row, column) advection displacement over a number of hours.
-
-    Unlike the old 'move one cell' rule, this uses kilometers/hour and grid
-    size. The meteorological convention (FROM direction) is the default.
-    """
+    """Wind displacement (row, col) in cells; row increases toward NORTH."""
     direction = str(wind_direction).upper().strip()
     if direction not in COMPASS_DIRECTIONS:
-        raise ValueError(f"Unknown wind direction {direction!r}")
+        raise ValueError(f"Unknown compass direction {direction!r}")
     if not np.isfinite(wind_speed_km_h) or wind_speed_km_h < 0:
-        raise ValueError("Wind speed must be finite and nonnegative (km/h)")
+        raise ValueError("Wind speed must be nonnegative km/h")
     if hours <= 0 or cell_size_km <= 0:
-        raise ValueError("hours and cell_size_km must be positive")
-
-    theta = COMPASS_DIRECTIONS[direction] * pi / 180.0
-    distance_in_cells = wind_speed_km_h * hours / cell_size_km
+        raise ValueError("hours and cell size must be positive")
+    bearing = COMPASS_DIRECTIONS[direction] * pi / 180.0
+    distance = float(wind_speed_km_h) * hours / cell_size_km
     sign = -1 if wind_direction_is_from else 1
-    # row 0 is SOUTH; column 0 is WEST.
-    return (sign * distance_in_cells * cos(theta),
-            sign * distance_in_cells * sin(theta))
-
-
-def _add_bilinear(grid, rows, cols, weights):
-    """Put moving-source emissions on fractional grid coordinates.
-
-    Bilinear deposition avoids breaks when wind carries pollution many grid
-    cells within an hour. Pollution beyond the model domain is exported.
-    """
-    nrow, ncol = grid.shape
-    r0 = np.floor(rows).astype(int)
-    c0 = np.floor(cols).astype(int)
-    frac_r = rows - r0
-    frac_c = cols - c0
-    for offset_r, factor_r in ((0, 1 - frac_r), (1, frac_r)):
-        for offset_c, factor_c in ((0, 1 - frac_c), (1, frac_c)):
-            rr = r0 + offset_r
-            cc = c0 + offset_c
-            valid = (rr >= 0) & (rr < nrow) & (cc >= 0) & (cc < ncol)
-            if np.any(valid):
-                np.add.at(grid, (rr[valid], cc[valid]),
-                          weights[valid] * factor_r[valid] * factor_c[valid])
-
-
-def _gaussian_filter_zero(array, sigma):
-    """Gaussian dispersion via a separable NumPy convolution (no SciPy).
-
-    sigma is in GRID CELLS. Beyond the modeled rectangular domain,
-    concentration is zero (pollution leaving the domain is not reintroduced).
-    The normalized Gaussian approximates horizontal diffusion over a step:
-        sigma^2 = 2 * K * dt.
-    """
-    array = np.asarray(array, dtype=float)
-    if sigma <= 1e-12:
-        return array.copy()
-
-    radius = max(1, ceil(4.0 * sigma))
-    offsets = np.arange(-radius, radius + 1, dtype=float)
-    kernel = np.exp(-0.5 * (offsets / sigma) ** 2)
-    kernel /= kernel.sum()
-
-    result = array
-    for axis in (0, 1):
-        padded = [(0, 0), (0, 0)]
-        padded[axis] = (radius, radius)
-        source = np.pad(result, padded, mode="constant")
-        new = np.zeros_like(result)
-        for i, weight in enumerate(kernel):
-            if axis == 0:
-                new += weight * source[i:i + result.shape[0], :]
-            else:
-                new += weight * source[:, i:i + result.shape[1]]
-        result = new
-    return result
-
-
-def _shift_integer_zero(array, row_offset, col_offset):
-    """Shift a 2D array by whole cells without wrapping at boundaries."""
-    nrows, ncols = array.shape
-    dest_r0 = max(0, row_offset)
-    dest_r1 = min(nrows, nrows + row_offset)
-    dest_c0 = max(0, col_offset)
-    dest_c1 = min(ncols, ncols + col_offset)
-    result = np.zeros_like(array)
-    if dest_r1 > dest_r0 and dest_c1 > dest_c0:
-        result[dest_r0:dest_r1, dest_c0:dest_c1] = array[
-            dest_r0 - row_offset:dest_r1 - row_offset,
-            dest_c0 - col_offset:dest_c1 - col_offset,
-        ]
-    return result
-
-
-def _shift_bilinear_zero(array, row_offset, col_offset):
-    """Transport pollution a fractional number of cells by bilinear weights.
-
-    Unlike np.roll, this does not wrap emissions across the county's grid.
-    Positive row = north; positive column = east.
-    """
-    lower_r = floor(row_offset)
-    lower_c = floor(col_offset)
-    frac_r = row_offset - lower_r
-    frac_c = col_offset - lower_c
-    return (
-        (1 - frac_r) * (1 - frac_c) * _shift_integer_zero(array, lower_r, lower_c)
-        + frac_r * (1 - frac_c) * _shift_integer_zero(array, lower_r + 1, lower_c)
-        + (1 - frac_r) * frac_c * _shift_integer_zero(array, lower_r, lower_c + 1)
-        + frac_r * frac_c * _shift_integer_zero(array, lower_r + 1, lower_c + 1)
-    )
-
-
-def _continuous_hourly_emissions(daily_emissions, wind_row_cells,
-                                 wind_col_cells, cell_size_km,
-                                 source_plume_sigma_km, diffusivity_km2_h):
-    """Inject a full hour of CONTINUOUS release along the wind trajectory.
-
-    A point emission made 50 minutes ago has traveled farther than one made
-    5 minutes ago. Integrate all release times through fractional-cell
-    deposits along that path, then Gaussian-blur the resulting source.
-    This stops fast winds making isolated stripes one hour apart.
-    """
-    out = np.zeros_like(daily_emissions)
-    source_rows, source_cols = np.nonzero(daily_emissions)
-    if not len(source_rows):
-        return out
-
-    # Spatial samples <= 0.75 cell apart along the hourly wind trajectory.
-    max_cell_displacement = max(abs(wind_row_cells), abs(wind_col_cells))
-    samples = max(1, ceil(max_cell_displacement / 0.75))
-    fractions = (np.arange(samples, dtype=float) + 0.5) / samples
-
-    for r, c in zip(source_rows, source_cols):
-        # One day's source amount is released over 24 hours.
-        hour_mass = daily_emissions[r, c] / 24.0
-        positions_r = r + fractions * wind_row_cells
-        positions_c = c + fractions * wind_col_cells
-        _add_bilinear(out, positions_r, positions_c,
-                      np.full(samples, hour_mass / samples))
-
-    # Approximate initial horizontal plume width + half an hour of spread.
-    # sigma^2 = sigma_0^2 + 2 K t, with mean age t = 0.5 hours.
-    sigma_km = sqrt(source_plume_sigma_km ** 2 + diffusivity_km2_h)
-    if sigma_km > 0:
-        out = _gaussian_filter_zero(out, sigma=sigma_km / cell_size_km)
-    return out
+    return sign * distance * cos(bearing), sign * distance * sin(bearing)
 
 
 def _initialize_cached_climate_if_present():
-    """Let your existing nextAvgWindSpeed() use cached climate data.
-
-    nextAvgWindSpeed uses functions.climateData on a zero-probability row.
-    This reads a cache only if one exists; it doesn't access the internet or
-    create sample climate data.
-    """
+    """Support the zero-probability fallback inside nextAvgWindSpeed()."""
     if getattr(project_functions, "climateData", None) is not None:
         return
-    cached = Path("markov_chains/cached_climate_data.csv")
-    if cached.is_file():
+    path = Path("markov_chains/cached_climate_data.csv")
+    if path.is_file():
         import pandas as pd
-        project_functions.climateData = pd.read_csv(cached, skiprows=1)
+        project_functions.climateData = pd.read_csv(path, skiprows=1)
+
+
+# One puff is [ROW, COL, VAR_ROW, VAR_CROSS, VAR_COL, MASS].
+# Variances are measured in cell^2, positions in cell coordinates.
+PUFF_ROW, PUFF_COL, PUFF_VR, PUFF_VRC, PUFF_VC, PUFF_MASS = range(6)
+
+
+def _advance_puffs(puffs, delta_row, delta_col, diffusion_variance, survival):
+    """Advect/diffuse EXISTING pollution, keeping it outside county bounds."""
+    if len(puffs):
+        puffs[:, PUFF_ROW] += delta_row
+        puffs[:, PUFF_COL] += delta_col
+        puffs[:, PUFF_VR] += diffusion_variance
+        puffs[:, PUFF_VC] += diffusion_variance
+        puffs[:, PUFF_MASS] *= survival
+    return puffs
+
+
+def _emit_puffs(puffs, hourly_emissions, delta_row, delta_col,
+                source_sigma_cells, hourly_diffusion_var):
+    """Release new pollutants during each hour at all currently running plants.
+
+    Uniform emission times during the hour give a mean displacement of half
+    an hour and a displacement covariance = (u*u^T)/12. Existing pollution
+    is stored in SEPARATE puffs so it continues moving on later days.
+    """
+    rr, cc = np.nonzero(hourly_emissions > 0)
+    if not rr.size:
+        return puffs
+    mass_per_hour = hourly_emissions[rr, cc]
+    baseline_var = source_sigma_cells ** 2 + hourly_diffusion_var / 2.0
+    releases = np.column_stack((
+        rr + delta_row * 0.5,
+        cc + delta_col * 0.5,
+        np.full(rr.size, baseline_var + delta_row**2 / 12.0),
+        np.full(rr.size, delta_row * delta_col / 12.0),
+        np.full(rr.size, baseline_var + delta_col**2 / 12.0),
+        mass_per_hour,
+    ))
+    return np.concatenate((puffs, releases), axis=0)
+
+
+def rasterize_puffs(puffs, region, pixel_step=1.0, max_radius_sigma=4.0):
+    """Render persistent puffs into a 2D array at geographic-grid positions.
+
+    region=(row_min,row_max,col_min,col_max), in ORIGINAL EnviroGrid cells.
+    pixel_step=1 produces a county-resolution array; >1 produces a coarser
+    regional *display*, with values in the same index-per-base-cell units.
+    Puffs are NOT deleted if they fall outside region.
+    """
+    rmin, rmax, cmin, cmax = map(float, region)
+    if pixel_step <= 0 or rmax <= rmin or cmax <= cmin:
+        raise ValueError("Invalid raster bounds/pixel size")
+    nrows = ceil((rmax - rmin) / pixel_step)
+    ncols = ceil((cmax - cmin) / pixel_step)
+    out = np.zeros((nrows, ncols), dtype=float)
+    if len(puffs) == 0:
+        return out
+
+    # Ignore distant puffs only for rasterization, not for transport.
+    var = np.maximum(puffs[:, 2]+np.abs(puffs[:, 3]), puffs[:, 4]+np.abs(puffs[:, 3]))
+    rad = max_radius_sigma*np.sqrt(var + max(0., (pixel_step**2-1.)/12.))
+    mask = ((puffs[:, 0]+rad >= rmin) & (puffs[:, 0]-rad <= rmax)
+            & (puffs[:, 1]+rad >= cmin) & (puffs[:, 1]-rad <= cmax))
+    for row, col, vr, vrc, vc, mass in puffs[mask]:
+        if mass <= 0:
+            continue
+        # The positive-definite 2D covariance is preserved as the puff ages.
+        # For a coarse display, average spatial concentration over a pixel.
+        # (The base-cell raster does not need this extra display smoothing.)
+        display_variance = max(0.0, (pixel_step**2 - 1.0) / 12.0)
+        a, b, d = vr + display_variance, vrc, vc + display_variance
+        det = a*d - b*b
+        if det <= 0:
+            continue
+        max_sd = sqrt(max(a + abs(b), d + abs(b)))
+        radius = max_radius_sigma * max_sd
+        i0 = max(0, floor((row - radius - rmin) / pixel_step))
+        i1 = min(nrows, ceil((row + radius - rmin) / pixel_step))
+        j0 = max(0, floor((col - radius - cmin) / pixel_step))
+        j1 = min(ncols, ceil((col + radius - cmin) / pixel_step))
+        if i1 <= i0 or j1 <= j0:
+            continue
+        # Cell centers match original integer-indexed plant positions.
+        rgrid = rmin + (np.arange(i0, i1) + 0.5)*pixel_step - 0.5
+        cgrid = cmin + (np.arange(j0, j1) + 0.5)*pixel_step - 0.5
+        dy = rgrid[:, None] - row
+        dx = cgrid[None, :] - col
+        exponent = -0.5*(d*dy**2 - 2*b*dy*dx + a*dx**2)/det
+        out[i0:i1, j0:j1] += mass/(2*pi*sqrt(det)) * np.exp(exponent)
+    return out
 
 
 def simulate_air_pollution(
@@ -296,111 +351,137 @@ def simulate_air_pollution(
     initial_wind_direction="E", initial_wind_speed=5.0,
     use_markov_wind=True, use_markov_wind_speed=True,
     wind_direction_is_from=True,
-    eddy_diffusivity_km2_h=1.50,
-    source_plume_sigma_km=1.00,
-    daily_retention=0.90,
-    emission_per_mw=1.0, type_emission_factors=None,
-    operating_days=None, return_details=False,
+    eddy_diffusivity_km2_h=1.50, source_plume_sigma_km=1.00,
+    daily_retention=1.0, operating_days=None, operating_hours=None,
+    permit_status=None, sizes=None, active_center_ids=None,
+    training_runs=(1, 5), training_hours=1, seed=None,
+    plant_overrides=None, visualize=True,
+    plant_mode="scenario", scenario_capacity_mw=25.0,
+    daily_output="mean", verbose=True,
 ):
-    """Simulate daily weather and continuous hourly plume evolution.
+    """Return ONLY a list of daily 2D lists; optionally show the day slider.
 
-    Each DAY uses 24 HOURLY transport + emission updates. The previous
-    pollution advects u * 1 hour and Gaussian-spreads by sqrt(2K*1h), while
-    an hour of fresh emissions is continuously added along its wind path.
-    Both the length (u * t) and width (sqrt(2Kt)) grow with elapsed time.
-
-    Every day after day 1 calls BOTH of your project functions:
-        functions.nextWindDir(direction)
-        functions.nextAvgWindSpeed(speed_km_h)
-
-    operating_days = {"Plant name": (start_day, last_day_or_None)}.
-    Plants must ALSO have dataset status "OP" to emit.
-
-    Returns either history (list of 2D lists) or (history, info) for plotting.
+    operating_days = {plant_name: (first_day, last_day_or_None)} (inclusive).
+    operating_hours = {plant_name: (start_hour, stop_hour)} (stop exclusive).
+    plant_overrides = {plant_name: {"enabled": True, "capacity_mw": 100,
+                                    "plant_type": "natural_gas_combined"}}
+    Override factors and status only for explicitly modeled scenarios.
+    Default daily_output="mean" shows average hourly mass, including plumes
+    that crossed the county earlier that day. "end" shows the final hour.
     """
     if not isinstance(steps, int) or steps < 1:
         raise ValueError("steps must be a positive integer")
     if not 0 <= daily_retention <= 1:
-        raise ValueError("daily_retention must be between 0 and 1")
-    if eddy_diffusivity_km2_h < 0 or not np.isfinite(eddy_diffusivity_km2_h):
-        raise ValueError("eddy_diffusivity_km2_h must be finite and >= 0")
-    if source_plume_sigma_km < 0 or not np.isfinite(source_plume_sigma_km):
-        raise ValueError("source_plume_sigma_km must be finite and >= 0")
-
+        raise ValueError("daily_retention must be in [0,1]")
+    if not np.isfinite(eddy_diffusivity_km2_h) or eddy_diffusivity_km2_h < 0:
+        raise ValueError("Eddy diffusivity must be nonnegative")
+    if not np.isfinite(source_plume_sigma_km) or source_plume_sigma_km <= 0:
+        raise ValueError("Initial plume width must be positive")
+    if daily_output not in ("mean", "end"):
+        raise ValueError("daily_output must be 'mean' or 'end'")
     county = load_county(county_code, side_miles)
-    shape = county["shape"]
-    cell_km = county["cell_m"] / 1000.0
-    plants = county["plants"]
-    grid = np.zeros(shape, dtype=float)
+    shape, plants = county["shape"], county["plants"]
+    prepared = prepare_plants(plants, plant_mode, plant_overrides, scenario_capacity_mw)
+    centers = load_data_centers(county, permit_status, sizes)
+    active_centers = centers if active_center_ids is None else [d for d in centers if d["node"] in active_center_ids]
+    rng = random.Random(seed)
+    # Existing weather functions use global random generators, separately.
+    # A supplied seed also makes those common random generators reproducible.
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed % (2**32))
+    winds, speeds, demands, unmet, emitted, running_days = [], [], [], [], [], []
+    center_days = []
+    cell_km = county["cell_m"]/1000.0
+    hourly_diffusion_var = 2.0 * eddy_diffusivity_km2_h / cell_km**2
+    source_sigma_cells = source_plume_sigma_km / cell_km
+    hourly_survival = daily_retention**(1.0/24.0)
+    operation = operating_days or {}
+    hours = operating_hours or {}
+    puffs = np.empty((0, 6), dtype=float)
     history = []
-    winds = []
-    speeds = []
-    operating_days = {} if operating_days is None else operating_days
-    wind = str(initial_wind_direction).upper().strip()
+    wind = str(initial_wind_direction).strip().upper()
     speed = float(initial_wind_speed)
-    _initialize_cached_climate_if_present()
-
-    hourly_retention = daily_retention ** (1.0 / 24.0)
-    hourly_sigma_cells = sqrt(2.0 * eddy_diffusivity_km2_h) / cell_km
-
-    for day in range(1, steps + 1):
-        if day > 1:
-            if use_markov_wind:
-                try:
-                    wind = str(project_functions.nextWindDir(wind)).upper().strip()
-                except (FileNotFoundError, KeyError) as exc:
-                    raise RuntimeError(
-                        "Wind-direction Markov chain unavailable: check "
-                        "markov_chains/markov_chain_windDir.csv"
-                    ) from exc
-            if use_markov_wind_speed:
-                try:
-                    speed = float(project_functions.nextAvgWindSpeed(speed))
-                except (FileNotFoundError, KeyError, TypeError, AttributeError) as exc:
-                    raise RuntimeError(
-                        "Wind-speed Markov chain unavailable or climateData "
-                        "not initialized. Check markov_chains/markov_chain_wind.csv "
-                        "and your cached climate data (or call "
-                        "functions.initializeWeatherClimate() beforehand)."
-                    ) from exc
-
-        dr, dc = wind_displacement_cells(
-            wind, speed, 1.0, cell_km, wind_direction_is_from,
-        )
-        active = []
-        for plant in plants:
-            start, end = operating_days.get(plant["name"], (1, None))
-            if day >= start and (end is None or day <= end):
-                active.append(plant)
-
-        daily_emissions = make_emissions_grid(
-            active, shape, emission_per_mw, type_emission_factors,
-        )
-        hourly_emissions = _continuous_hourly_emissions(
-            daily_emissions, dr, dc, cell_km,
-            source_plume_sigma_km, eddy_diffusivity_km2_h,
-        )
-
-        for _ in range(24):
-            # Gaussian convolution solves horizontal diffusion over one hour.
-            # Displacement by actual wind speed solves constant-wind advection.
-            grid *= hourly_retention
-            if hourly_sigma_cells > 0:
-                grid = _gaussian_filter_zero(grid, sigma=hourly_sigma_cells)
-            if abs(dr) > 1e-12 or abs(dc) > 1e-12:
-                grid = _shift_bilinear_zero(grid, dr, dc)
-            # An operating plant emits again EVERY hour, not only on day 1.
-            grid += hourly_emissions
-
-        history.append(grid.tolist())
-        winds.append(wind)
+    if use_markov_wind_speed:
+        _initialize_cached_climate_if_present()
+    if verbose:
+        print(f"Plant mode: {plant_mode}; {len(active_centers)} hypothetical active data centers")
+        for p in prepared:
+            status = "dataset OP" if p["reported"] else "hypothetical activation"
+            cap = " (assumed capacity)" if p["assumed_capacity"] else ""
+            print(f"  {p['name']}: {status}, {p['kind']}, {p['capacity_mw']:g} MW{cap}, CF={p['cf']:.3f}, CO2={p['rate']:g}")
+    if not any(p["rate"] > 0 and p["capacity_mw"] > 0 for p in prepared):
+        warnings.warn("No eligible local CO2-emitting plants: a zero plume is expected. "
+                      "Check fuel types/capacities or use explicit hypothetical overrides.")
+    region = (0., shape[0], 0., shape[1])
+    for day in range(1, steps+1):
+        # Your wind SPEED chain was trained on DAILY averages.
+        if day > 1 and use_markov_wind_speed:
+            speed = float(project_functions.nextAvgWindSpeed(speed))
+        active = [p for p in prepared if day >= operation.get(p["name"], (1, None))[0]
+                  and (operation.get(p["name"], (1, None))[1] is None
+                       or day <= operation[p["name"]][1])]
+        windows = [hours.get(p["name"], (0, 24)) for p in active]
+        schedules = [baseline_schedule(p, rng, window) for p, window in zip(active, windows)]
+        demand, profiles = hourly_training_demand(active_centers, rng, training_runs, training_hours, by_center=True)
+        served_fraction = np.zeros(24)
+        daily_grid = np.zeros(shape)
+        directions = []
+        daily_unmet = daily_emitted = 0.
+        running = set()
+        for hour in range(24):
+            # The updated wind DIRECTION chain was trained on consecutive
+            # hours; transition every hour, including across midnight.
+            if (day > 1 or hour > 0) and use_markov_wind:
+                wind = str(project_functions.nextWindDir(wind)).strip().upper()
+            directions.append(wind)
+            dr, dc = wind_displacement_cells(wind, speed, 1., cell_km, wind_direction_is_from)
+            source, shortfall, online = hourly_dispatch(active, shape, schedules, windows, hour, demand[hour])
+            served_fraction[hour] = np.clip((demand[hour] - shortfall) / demand[hour], 0, 1) if demand[hour] > 0 else 0.
+            daily_unmet += shortfall
+            daily_emitted += float(source.sum())
+            running.update(online)
+            _advance_puffs(puffs, dr, dc, hourly_diffusion_var, hourly_survival)
+            puffs = _emit_puffs(puffs, source, dr, dc, source_sigma_cells, hourly_diffusion_var)
+            if daily_output == "mean":
+                daily_grid += rasterize_puffs(puffs, region)/24.
+        if daily_output == "end":
+            daily_grid = rasterize_puffs(puffs, region)
+        history.append(daily_grid.tolist())
+        # Most frequent hourly wind direction; ties use first observed.
+        winds.append(max(dict.fromkeys(directions), key=directions.count))
         speeds.append(speed)
-
-    if return_details:
-        return history, {**county, "winds": winds, "speeds": speeds,
-                         "eddy_diffusivity_km2_h": eddy_diffusivity_km2_h,
-                         "source_plume_sigma_km": source_plume_sigma_km,
-                         "wind_direction_is_from": wind_direction_is_from}
+        demands.append(float(demand.sum()))
+        unmet.append(daily_unmet)
+        emitted.append(daily_emitted)
+        running_days.append(running)
+        # Allocate locally supplied energy proportionally to coincident requests.
+        # This is an energy-accounting assumption, not a measured power flow.
+        day_centers = {}
+        for d in centers:
+            profile = profiles.get(d["node"], np.zeros(24))
+            supplied = profile * served_fraction
+            mw = GPU_SIZES[d["size"]]*0.700*0.80*1.54/1000
+            day_centers[d["node"]] = {"requested": float(profile.sum()),
+                "served": float(supplied.sum()), "training_hours": float(profile.sum()/mw),
+                "equivalent_served_hours": float(supplied.sum()/mw),
+                "hourly_requested": profile, "hourly_served": supplied}
+        center_days.append(day_centers)
+        if verbose:
+            print(f"Day {day:02}: {len(running)} plants ran | AI {demand.sum():.1f} MWh | "
+                  f"not supplied locally {daily_unmet:.1f} MWh | emitted {daily_emitted:.1f} t | "
+                  f"grid max {daily_grid.max():.4g} t/cell")
+            for d in centers:
+                q = day_centers[d["node"]]
+                print(f"  {d['node']} {d['name']}: {q['training_hours']:.2f} h requested | "
+                      f"{q['requested']:.2f} MWh requested | {q['served']:.2f} MWh locally supplied")
+    if visualize:
+        show_step_graph(history, {**county, "centers": centers, "winds": winds,
+                        "speeds": speeds, "demands": demands, "unmet": unmet,
+                        "emitted": emitted, "running": running_days, "prepared": prepared,
+                        "center_days": center_days,
+                        "plant_mode": plant_mode, "daily_output": daily_output,
+                        "wind_direction_is_from": wind_direction_is_from})
     return history
 
 
@@ -431,37 +512,55 @@ def show_step_graph(history, details, show_plant_names=False):
     # county, while drawing the actual county boundary clearly on top.
     peak = max(float(np.max(step)) for step in history)
     fig, ax = plt.subplots(figsize=(11, 8))
-    fig.subplots_adjust(bottom=0.23, right=0.86)
+    fig.subplots_adjust(bottom=0.34, right=0.86, top=0.82)
     ax.set_facecolor("#24272d")
 
     image = ax.imshow(
         history[0], origin="lower", cmap="inferno", interpolation="nearest",
         norm=PowerNorm(gamma=0.4, vmin=0, vmax=max(peak, 1e-12)),
     )
-    fig.colorbar(image, ax=ax, label="Relative air-pollution index")
+    fig.colorbar(image, ax=ax, label="Modeled CO2 tonnes per cell (" + ("daily mean" if details["daily_output"] == "mean" else "day end") + ")")
     _draw_county_outline(
         ax, details["boundary"], details["left"],
         details["bottom"], details["cell_m"],
     )
 
+    # Distinguish hypothetical availability from dataset status and actual
+    # simulated operation (green ring updated with the day slider).
+    eligible_names = {p["name"] for p in details["prepared"]}
     op_plants = [p for p in plants if str(p.get("status", "")).strip().upper() == "OP"]
-    other_plants = [p for p in plants if str(p.get("status", "")).strip().upper() != "OP"]
-    if other_plants:
-        ax.scatter([p["col"] for p in other_plants],
-                   [p["row"] for p in other_plants],
-                   marker="x", s=55, color="cyan", linewidths=1.5, zorder=6,
-                   label=f"Not marked operating ({len(other_plants)})")
-    if op_plants:
-        ax.scatter([p["col"] for p in op_plants],
-                   [p["row"] for p in op_plants],
-                   marker="o", s=70, facecolors="lime", edgecolors="black",
-                   zorder=7, label=f"Marked OP ({len(op_plants)})")
+    scenario_plants = [p for p in plants if p["name"] in eligible_names and p not in op_plants]
+    other_plants = [p for p in plants if p not in op_plants and p not in scenario_plants]
+    for group, marker, color, label in [
+        (other_plants, "x", "cyan", "Not enabled"),
+        (op_plants, "o", "white", "Dataset OP"),
+        (scenario_plants, "^", "orange", "Hypothetical plant"),
+    ]:
+        if group:
+            ax.scatter([p["col"] for p in group], [p["row"] for p in group],
+                       marker=marker, color=color, s=50, zorder=6, label=label)
+    running_markers = ax.scatter([], [], s=115, facecolors="none", edgecolors="lime",
+                                linewidths=1.6, zorder=8, label="Ran during day")
 
     if show_plant_names:
         for p in plants:
             ax.annotate(str(p["name"]), (p["col"], p["row"]),
                         xytext=(5, 4), textcoords="offset points", fontsize=7)
 
+    centers = details["centers"]
+    if centers:
+        ax.scatter([d["col"] for d in centers], [d["row"] for d in centers],
+                   marker="s", facecolors="none", edgecolors="deepskyblue", s=65,
+                   zorder=8, label="Data center location / idle")
+    dc_powered = ax.scatter([], [], marker="s", color="deepskyblue", edgecolors="white",
+                           s=95, zorder=9, label="AI demand fully supplied locally")
+    dc_short = ax.scatter([], [], marker="s", color="magenta", edgecolors="white",
+                         s=95, zorder=9, label="AI demand not fully supplied locally")
+    dc_labels = [ax.annotate("", (d["col"], d["row"]), xytext=(7, -12),
+                     textcoords="offset points", fontsize=7, color="white", zorder=10,
+                     bbox=dict(facecolor="#24272d", edgecolor="none", alpha=.85, pad=2))
+                 for d in centers]
+    activity_ax = fig.add_axes([0.14, 0.12, 0.70, 0.13])
     ax.legend(loc="upper right", fontsize=8)
     ax.set_xlim(-0.5, cols - 0.5)
     ax.set_ylim(-0.5, rows - 0.5)
@@ -470,23 +569,44 @@ def show_step_graph(history, details, show_plant_names=False):
     ax.set_ylabel("EnviroGrid row (south to north)")
 
     def update_title(day_index):
-        current = np.asarray(history[day_index])
-        current_peak = float(np.max(current))
-        # The 1%-of-peak threshold is for DISPLAY only: not exposure risk.
-        plume_area = float(np.count_nonzero(
-            current >= 0.01 * current_peak
-        )) * details["side_miles"] ** 2 if current_peak > 0 else 0.0
         wind = details["winds"][day_index]
         speed = details["speeds"][day_index]
         label = "from" if details["wind_direction_is_from"] else "toward"
-        ax.set_title(
-            f"Washington County Air Pollution — Day {day_index + 1}/{len(history)}\n"
-            f"Wind {label} {wind}: {speed:.1f} km/h  |  "
-            f"Plume footprint (>=1% peak): {plume_area:.1f} sq mi"
+        active = [p for p in plants if p["name"] in details["running"][day_index]]
+        running_markers.set_offsets(np.array([[p["col"], p["row"]] for p in active]).reshape(-1, 2))
+        center_data = details["center_days"][day_index]
+        full, short = [], []
+        for d, label_artist in zip(centers, dc_labels):
+            q = center_data[d["node"]]
+            requested, served = q["requested"], q["served"]
+            if requested > 1e-9:
+                (full if served >= requested - 1e-8 else short).append([d["col"], d["row"]])
+            label_artist.set_text(f"{d['node']} | {q['training_hours']:.1f} h requested\n"
+                                  f"{served:.1f}/{requested:.1f} MWh local")
+        dc_powered.set_offsets(np.asarray(full).reshape(-1, 2))
+        dc_short.set_offsets(np.asarray(short).reshape(-1, 2))
+        activity_ax.clear()
+        requested_hourly = sum((q["hourly_requested"] for q in center_data.values()), np.zeros(24))
+        supplied_hourly = sum((q["hourly_served"] for q in center_data.values()), np.zeros(24))
+        activity_ax.bar(np.arange(24), requested_hourly, color="#e1a3ce", label="Requested AI energy")
+        activity_ax.bar(np.arange(24), supplied_hourly, color="#159bc4", label="Locally supplied")
+        activity_ax.set(xlim=(-.5, 23.5), xticks=[0, 4, 8, 12, 16, 20, 23],
+                        xlabel="Hour of selected day", ylabel="MWh")
+        activity_ax.legend(loc="upper right", fontsize=7)
+        activity_ax.tick_params(labelsize=8)
+        fig.suptitle(
+            f"County CO2 — {details['plant_mode']} mode — Day {day_index + 1}/{len(history)}\n"
+            f"Dominant wind {label} {wind} | daily mean {speed:.1f} km/h | {len(active)} plants ran\n"
+            f"Emitted: {details['emitted'][day_index]:.1f} t | AI: {details['demands'][day_index]:.1f} MWh | "
+            f"Not supplied locally: {details['unmet'][day_index]:.1f} MWh",
+            fontsize=11, y=0.97,
         )
 
     update_title(0)
-    slider_ax = fig.add_axes([0.19, 0.09, 0.63, 0.035])
+    if len(history) == 1:
+        plt.show()
+        return
+    slider_ax = fig.add_axes([0.19, 0.035, 0.63, 0.025])
     slider = Slider(slider_ax, "Day", 1, len(history), valinit=1, valstep=1)
 
     def on_step(value):
@@ -500,26 +620,6 @@ def show_step_graph(history, details, show_plant_names=False):
     plt.show()
 
 
+
 if __name__ == "__main__":
-    history, details = simulate_air_pollution(
-        steps=30,
-        county_code="125",           # Washington County, PA
-        side_miles=0.3,             # same resolution as the plant locator
-        initial_wind_direction="E",  # meteorological FROM east
-        initial_wind_speed=5.0,     # km/h
-        use_markov_wind=True,       # your functions.nextWindDir()
-        use_markov_wind_speed=True, # your functions.nextAvgWindSpeed()
-        eddy_diffusivity_km2_h=1.50, # wider spread (was 0.25), illustrative
-        source_plume_sigma_km=1.00,  # wider source plume (was 0.35), illustrative
-        daily_retention=0.90,      # assumed daily survival (not calibrated)
-        return_details=True,
-    )
-    print(f"Plants listed in this county: {len(details['plants'])}")
-    print("Marked operating:", sum(
-        str(p.get("status", "")).strip().upper() == "OP"
-        for p in details["plants"]
-    ))
-    for p in details["plants"]:
-        print(f"  {p['name']}: {p['status']} | type={p['type']} | "
-              f"MW={p['capacity_mw']} | grid=({p['row']}, {p['col']})")
-    show_step_graph(history, details)
+    history = simulate_air_pollution(steps=30, plant_mode="scenario", daily_output="mean")
