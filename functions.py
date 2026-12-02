@@ -263,3 +263,83 @@ def blackout(PG, importance):
 		if nodeList:
 			rankedList.extend(random.sample(nodeList, len(nodeList)))
 	PG.nodes[rankedList[0]]['status'] = "offline"
+
+
+def add_substations_to_grid(county, PG, seed=42):
+    """
+    Add CSV substations as NetworkX nodes.
+
+    Keeps records with voltage and valid coordinates. Existing substation
+    classifications are preserved; missing ones are randomly assigned
+    'distribution' or 'transmission'. Returns added node IDs.
+    """
+    csv_file = "substations.csv"
+    """
+    if not csv_file.is_file():
+        raise FileNotFoundError(f"Could not find substation CSV: {csv_file}")
+    """
+    data = pd.read_csv(csv_file)
+    required = {"@id", "@lat", "@lon", "substation", "voltage"}
+    missing = required.difference(data.columns)
+    if missing:
+        raise ValueError("CSV missing columns: " + ", ".join(sorted(missing)))
+
+    rng = random.Random(seed)
+    rows, cols = county["shape"]
+    left, bottom, cell_m = county["left"], county["bottom"], county["cell_m"]
+
+    # Convert longitude/latitude to the projected county coordinate system.
+    lat = pd.to_numeric(data["@lat"], errors="coerce")
+    lon = pd.to_numeric(data["@lon"], errors="coerce")
+    valid = lat.notna() & lon.notna()
+    data = data.loc[valid].copy()
+    lat, lon = lat.loc[valid], lon.loc[valid]
+
+    if data.empty:
+        return []
+
+    points = gpd.GeoSeries(
+        gpd.points_from_xy(lon, lat),
+        index=data.index,
+        crs="EPSG:4326",
+    ).to_crs(county["crs"])
+
+    added_nodes = []
+
+    for index, sub in data.iterrows():
+        voltage = sub["voltage"]
+        if pd.isna(voltage) or not str(voltage).strip():
+            continue
+
+        classification = sub["substation"]
+        if pd.isna(classification) or not str(classification).strip():
+            classification = rng.choice(["distribution", "transmission"])
+        else:
+            classification = str(classification).strip().lower()
+
+        x, y = points.loc[index].x, points.loc[index].y
+        col = floor((x - left) / cell_m)
+        row = floor((y - bottom) / cell_m)
+
+        # Ignore substations outside the rectangular model grid.
+        if not (0 <= row < rows and 0 <= col < cols):
+            continue
+
+        node_id = f"substation_{int(sub['@id'])}"
+        if node_id in PG:
+            raise ValueError(f"Graph already contains node {node_id}")
+
+        PG.add_node(
+            node_id,
+            Type="substation",
+            voltage=str(voltage).strip(),
+            substation=str(classification),
+            row=int(row),
+            col=int(col),
+            latitude=float(sub["@lat"]),
+            longitude=float(sub["@lon"]),
+        )
+        added_nodes.append(node_id)
+
+    return added_nodes
+
