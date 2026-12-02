@@ -265,7 +265,7 @@ def blackout(PG, importance):
 	PG.nodes[rankedList[0]]['status'] = "offline"
 
 
-def add_substations_to_grid(county, PG, seed=42):
+def addSubstationsToGrid(county, PG, seed=42):
     """
     Add CSV substations as NetworkX nodes.
 
@@ -274,6 +274,7 @@ def add_substations_to_grid(county, PG, seed=42):
     'distribution' or 'transmission'. Returns added node IDs.
     """
     csv_file = "substations.csv"
+    
     """
     if not csv_file.is_file():
         raise FileNotFoundError(f"Could not find substation CSV: {csv_file}")
