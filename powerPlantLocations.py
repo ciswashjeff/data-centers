@@ -14,8 +14,8 @@ from enviro_Grid_generator_from_census import read_county, MILE_IN_METERS
 POWER_PLANTS = "Power_Plants/Power_Plants.shp"
 
 
-def get_county_power_plants(
-    county_code="003",
+def getCountyPowerPlants(
+    county_code="125",
     side_miles=0.3,
     operating_only=True
 ):
