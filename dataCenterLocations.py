@@ -15,7 +15,7 @@ from enviro_Grid_generator_from_census import read_county, MILE_IN_METERS
 DATA_CENTERS = "DataCenterProjectTrackingAllProjects.csv"
 
 
-def add_data_centers(
+def addDataCenters(
     PG,
     county_code="125",
     side_miles=0.3,

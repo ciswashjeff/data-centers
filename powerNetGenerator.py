@@ -8,5 +8,7 @@ import dataCenterLocations as dcl
 
 
 powerPlantLoc  = ppl.getCountyPowerPlants()
+substationLoc = ssl.addSubstationsToGrid(125, PG, csv_file="substations.csv", seed=None):
+dataCenterLoc = dcl.addDataCenters(PG)
 
-
+print(powerPlantLoc)
