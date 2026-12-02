@@ -5,7 +5,7 @@ import networkx as nx
 from shapely.geometry import Point
 
 
-def add_substations_to_grid(county, PG, csv_file="substations.csv",
+def addSubstationsToGrid(county, PG, csv_file="substations.csv",
                             seed=None):
     """
     Load substations, determine their EnviroGrid positions,
