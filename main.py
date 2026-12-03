@@ -76,7 +76,7 @@ def add_to_records(array, index):
 SIMULATION
 """
 
-steps = 365
+steps = 20
 temp = 20
 currState = "Clear"
 currAvgSpeed = 5
@@ -106,8 +106,9 @@ for i in range(steps):
     currAvgSpeed = func.nextAvgWindSpeed(currAvgSpeed)
     powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
 
+    nx.set_node_attributes(PG, "status", "online")
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
-        #func.blackout(PG, importance)
+        func.blackout(PG, importance)
         powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
 
     supplyHistory.append(powerInfo['supply'].agg('sum'))

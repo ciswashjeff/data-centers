@@ -271,7 +271,7 @@ def blackout(PG, importance):
 		nodeList = [n for n, attr in PG.nodes(data=True) if attr.get("type") == i and attr.get("status") == "online"]
 		if nodeList:
 			rankedList.extend(random.sample(nodeList, len(nodeList)))
-	PG.nodes[rankedList[0]]['status'] = "offline"
+			PG.nodes[rankedList[0]]['status'] = "offline"
 
 '''
 # Air and heat pollution
