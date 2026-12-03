@@ -264,83 +264,242 @@ def blackout(PG, importance):
 			rankedList.extend(random.sample(nodeList, len(nodeList)))
 	PG.nodes[rankedList[0]]['status'] = "offline"
 
+'''
+# Air and heat pollution 
+# Existing NetworkX, power and weather functions are unchanged.
+'''
+from math import ceil, cos, exp, expm1, floor, pi, sin, sqrt
 
-def addSubstationsToGrid(county, PG, seed=42):
-    """
-    Add CSV substations as NetworkX nodes.
 
-    Keeps records with voltage and valid coordinates. Existing substation
-    classifications are preserved; missing ones are randomly assigned
-    'distribution' or 'transmission'. Returns added node IDs.
-    """
-    csv_file = "substations.csv"
-    
-    """
-    if not csv_file.is_file():
-        raise FileNotFoundError(f"Could not find substation CSV: {csv_file}")
-    """
-    data = pd.read_csv(csv_file)
-    required = {"@id", "@lat", "@lon", "substation", "voltage"}
-    missing = required.difference(data.columns)
-    if missing:
-        raise ValueError("CSV missing columns: " + ", ".join(sorted(missing)))
+# Capacity factors are reference values only: supply is already calculated.
+# None = unknown/not applicable. Landfill gas uses biomass as a proxy.
+PLANT_ATTRIBUTES = {
+    "coal":                 (0.488, 1.050, 0.33, 0.40),
+    "natural_gas_combined": (0.587, 0.437, 0.50, 0.40),
+    "natural_gas_turbine":  (0.136, 0.437, 0.35, 0.60),
+    "oil":                  (0.105, 1.109, 0.33, 0.40),
+    "nuclear":              (0.911, 0.000, 0.33, 0.30),
+    "hydroelectric":        (0.344, 0.000, 1.00, 0.00),
+    "wind":                 (0.338, 0.000, 1.00, 0.00),
+    "solar":                (0.240, 0.000, 1.00, 0.00),
+    "biomass":              (0.584, None,  0.30, 0.40),
+    "geothermal":          (0.659, None,  0.12, 0.20),
+    "landfill_gas":        (0.584, None,  0.30, 0.40),
+    "thermal":             (0.587, 0.437, 0.50, 0.40),
+    "datacenter":          (None,  0.000, None, 0.80),
+    "tsub":                (None,  0.000, 1.00, 0.00),
+    "dsub":                (None,  0.000, 1.00, 0.00),
+    "urban":               (None,  0.000, 1.00, 0.00),
+    "suburban":            (None,  0.000, 1.00, 0.00),
+}
 
-    rng = random.Random(seed)
-    rows, cols = county["shape"]
-    left, bottom, cell_m = county["left"], county["bottom"], county["cell_m"]
+# Environmental coefficients used by the differential equations.
+CELL_SIZE_MILES = 0.3
+AIR_PARAMETERS = {
+    "diffusivity": 1.50,       # km^2/h
+    "plumeSigma": 1.00,        # km
+    "dailyRetention": 1.0,    # fraction per day
+}
+HEAT_PARAMETERS = {
+    "diffusivity": 0.025,      # km^2/h
+    "advectionFraction": 0.10, # fraction of wind velocity
+    "mixingHeight": 100.0,    # m
+    "airHeatCapacity": 1200.0,# J/(m^3*K), reference value
+    "referenceTemperature": 20.0, # C
+    "calmCoolingTime": 1.0,    # h
+    "windExchangeFactor": 0.25,
+    "ventilationLength": 1.0, # km
+    "substeps": 12,           # minimum steps/h
+}
 
-    # Convert longitude/latitude to the projected county coordinate system.
-    lat = pd.to_numeric(data["@lat"], errors="coerce")
-    lon = pd.to_numeric(data["@lon"], errors="coerce")
-    valid = lat.notna() & lon.notna()
-    data = data.loc[valid].copy()
-    lat, lon = lat.loc[valid], lon.loc[valid]
+# Read a node's pollution coefficients without changing the graph.
+# Output: (capacity factor, CO2 rate, efficiency, sensible heat fraction).
+def pollution_coefficients(PG, node):
+    data = PG.nodes[node]
+    kind = data["type"]
+    if kind == "thermal" and pd.notna(data.get("fuel")) and data.get("fuel"):
+        kind = str(data["fuel"]).strip().lower()
+    return PLANT_ATTRIBUTES.get(kind, (None, None, 1.0, 0.0))
 
-    if data.empty:
-        return []
+# Input: node ID such as "(10, 15)" or (10, 15).
+# Output: (row, col), both integers; does not modify the graph.
+def pollution_cell(node):
+    if isinstance(node, str):
+        row, col = node.strip().strip("()").split(",")
+        return int(row), int(col)
+    return node
 
-    points = gpd.GeoSeries(
-        gpd.points_from_xy(lon, lat),
-        index=data.index,
-        crs="EPSG:4326",
-    ).to_crs(county["crs"])
+# Inputs: graph, node, electrical supply (W), time (h).
+# Output: CO2 tonnes, or None if the rate is unknown.
+# M = P(MW) * hours * emission rate (tonnes/MWh).
+def calculateCO2(PG, node, powerW, hours):
+    _, rate, _, _ = pollution_coefficients(PG, node)
+    if rate is None:
+        return None
+    return max(0.0, powerW) / 1e6 * hours * rate
 
-    added_nodes = []
+# Inputs: graph, node, supply/demand (W), time (h).
+# Output: sensible waste heat (MWh thermal).
+# Plant: Q = P(MW)*hours*(1/efficiency - 1)*fraction.
+# Data center: Q = demand(MW)*hours*fraction.
+def calculateWasteHeat(PG, node, supplyW, demandW, hours):
+    _, _, efficiency, fraction = pollution_coefficients(PG, node)
+    if PG.nodes[node]["type"] == "datacenter":
+        return max(0.0, demandW) / 1e6 * hours * fraction
+    return max(0.0, supplyW) / 1e6 * hours * (1/efficiency - 1) * fraction
 
-    for index, sub in data.iterrows():
-        voltage = sub["voltage"]
-        if pd.isna(voltage) or not str(voltage).strip():
+# Meteorological wind direction (from), speed (km/h), cell width (km).
+# Output: row and column displacement in one hour (cells).
+COMPASS = {d: i * pi / 8 for i, d in enumerate(
+    ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"))}
+def wind_displacement_cells(direction, speed, cell_km):
+    # Meteorological direction is where wind comes FROM. Rows increase south.
+    angle = COMPASS[direction]
+    distance = speed / cell_km
+    return distance * cos(angle), -distance * sin(angle)
+
+# Input: puff array, grid shape. Output: 2D CO2 tonnes/cell.
+def rasterize_puffs(puffs, shape):
+    rows, cols = shape
+    out = np.zeros(shape)
+    for row, col, a, b, d, mass in puffs:
+        radius = 4 * sqrt(max(a + abs(b), d + abs(b)))
+        i0, i1 = max(0, floor(row-radius)), min(rows, ceil(row+radius))
+        j0, j1 = max(0, floor(col-radius)), min(cols, ceil(col+radius))
+        if i1 <= i0 or j1 <= j0:
             continue
+        dy = np.arange(i0, i1)[:, None] - row
+        dx = np.arange(j0, j1)[None, :] - col
+        det = a*d-b*b
+        exponent = -0.5*(d*dy**2-2*b*dy*dx+a*dx**2)/det
+        out[i0:i1, j0:j1] += mass/(2*pi*sqrt(det))*np.exp(exponent)
+    return out
 
-        classification = sub["substation"]
-        if pd.isna(classification) or not str(classification).strip():
-            classification = rng.choice(["distribution", "transmission"])
-        else:
-            classification = str(classification).strip().lower()
+# AIR POLLUTION
+# dC/dt = -u dot grad(C) + K laplacian(C) + S_CO2.
+# Inputs: PG (read only), powerHistory (daily DataFrames in W), 2D grid,
+# daily wind speeds (km/h), 24 hourly wind directions per day, cell width (mi).
+# Output: history[day][row][col], daily mean CO2 tonnes per cell.
+# Unknown emission factors are omitted; this is not a complete emissions inventory.
+def runAirPollutionSim(PG, powerHistory, grid, windSpeedHistory,
+                       windDirHistory, side_miles=None):
+    shape = np.shape(grid)
+    cell_km = (CELL_SIZE_MILES if side_miles is None else side_miles) * 1.609344
+    diffusion = 2 * AIR_PARAMETERS["diffusivity"] / cell_km**2
+    sigma = AIR_PARAMETERS["plumeSigma"] / cell_km
+    survival = AIR_PARAMETERS["dailyRetention"]**(1/24)
+    # Each puff stores row, col, row variance, covariance, col variance, mass.
+    puffs = np.empty((0, 6))
+    history = []
 
-        x, y = points.loc[index].x, points.loc[index].y
-        col = floor((x - left) / cell_m)
-        row = floor((y - bottom) / cell_m)
+    for day, powerInfo in enumerate(powerHistory):
+        source = np.zeros(shape)
+        for node, info in powerInfo.iterrows():
+            emissions = calculateCO2(PG, node, info["supply"], 1)
+            if emissions is not None and emissions > 0:
+                source[pollution_cell(node)] += emissions
+        rr, cc = np.nonzero(source > 0)
+        mass = source[rr, cc]
+        daily = np.zeros(shape)
 
-        # Ignore substations outside the rectangular model grid.
-        if not (0 <= row < rows and 0 <= col < cols):
+        for direction in windDirHistory[day]:
+            dr, dc = wind_displacement_cells(direction, windSpeedHistory[day], cell_km)
+            # Move old puffs and expand their Gaussian variance: sigma^2 += 2*K*dt.
+            puffs[:, :2] += (dr, dc)
+            puffs[:, [2, 4]] += diffusion
+            puffs[:, 5] *= survival
+
+            # Continuous hourly release approximated by a Gaussian at mid-hour.
+            # The extra covariance accounts for spreading along the wind path.
+            variance = sigma**2 + diffusion/2
+            releases = np.column_stack((
+                rr + dr/2, cc + dc/2,
+                np.full(len(rr), variance + dr**2/12),
+                np.full(len(rr), dr*dc/12),
+                np.full(len(rr), variance + dc**2/12), mass
+            ))
+            puffs = np.concatenate((puffs, releases), axis=0)
+            daily += rasterize_puffs(puffs, shape) / 24
+        history.append(daily.tolist())
+    return history
+
+# Bilinear advection, zero anomaly outside the rectangular grid.
+def _shift_zero(grid, dr, dc):
+    rows, cols = grid.shape
+    out = np.zeros_like(grid)
+    ir, ic = floor(dr), floor(dc)
+    fr, fc = dr-ir, dc-ic
+    for rshift, rw in ((ir, 1-fr), (ir+1, fr)):
+        if rw == 0:
             continue
+        rs, re = max(0, -rshift), min(rows, rows-rshift)
+        if re <= rs:
+            continue
+        for cshift, cw in ((ic, 1-fc), (ic+1, fc)):
+            if cw == 0:
+                continue
+            cs, ce = max(0, -cshift), min(cols, cols-cshift)
+            if ce > cs:
+                out[rs+rshift:re+rshift, cs+cshift:ce+cshift] += (
+                    rw*cw*grid[rs:re, cs:ce]
+                )
+    return out
 
-        node_id = f"substation_{int(sub['@id'])}"
-        if node_id in PG:
-            raise ValueError(f"Graph already contains node {node_id}")
+# HEAT POLLUTION
+# dtheta/dt = -u_eff dot grad(theta) + K laplacian(theta) + q - lambda*theta.
+# Inputs: same as air pollution, plus daily ambient temperature (C).
+# Output: history[day][row][col], daily mean excess air temperature (C).
+# Coefficients are illustrative, not calibrated. Power is constant per day.
+def runHeatPollutionSim(PG, powerHistory, grid, windSpeedHistory,
+                        windDirHistory, tempHistory, side_miles=None):
+    shape = np.shape(grid)
+    cell_m = (CELL_SIZE_MILES if side_miles is None else side_miles) * 1609.344
+    cell_km = cell_m/1000
+    p = HEAT_PARAMETERS
+    theta = np.zeros(shape)
+    history = []
 
-        PG.add_node(
-            node_id,
-            Type="substation",
-            voltage=str(voltage).strip(),
-            substation=str(classification),
-            row=int(row),
-            col=int(col),
-            latitude=float(sub["@lat"]),
-            longitude=float(sub["@lon"]),
-        )
-        added_nodes.append(node_id)
+    for day, powerInfo in enumerate(powerHistory):
+        source = np.zeros(shape)
+        speed = windSpeedHistory[day]
+        for node, info in powerInfo.iterrows():
+            heat = calculateWasteHeat(PG, node, info["supply"], info["demand"], 1)
+            if heat > 0:
+                source[pollution_cell(node)] += heat
 
-    return added_nodes
+        # Convert hourly MWh heat to K/h using the modeled air-layer heat capacity.
+        rho_cp = p["airHeatCapacity"] * (p["referenceTemperature"] + 273.15) / (tempHistory[day] + 273.15)
+        source = source*3.6e9 / (rho_cp*cell_m**2*p["mixingHeight"])
+        cooling = 1/p["calmCoolingTime"] + p["windExchangeFactor"]*speed/p["ventilationLength"]
+        daily = np.zeros(shape)
 
+        for direction in windDirHistory[day]:
+            dr, dc = wind_displacement_cells(direction, speed, cell_km)
+            dr *= p["advectionFraction"]
+            dc *= p["advectionFraction"]
+            # Stable substeps: diffusion alpha <= .24 and <= one cell of advection.
+            n = max(int(p["substeps"]), ceil(p["diffusivity"]/(.24*cell_km**2)),
+                    ceil(abs(dr)), ceil(abs(dc)))
+            dt = 1/n
+            alpha = p["diffusivity"]*dt/cell_km**2
+            loss = exp(-cooling*dt/2)
+            gain = -expm1(-cooling*dt/2)/cooling if cooling else dt/2
+            mean = np.zeros(shape)
+
+            for _ in range(n):
+                old = theta
+                # Half-step heating/cooling, bilinear advection, five-point diffusion.
+                moved = _shift_zero(loss*theta + gain*source, dr*dt, dc*dt)
+                diffused = (1-4*alpha)*moved
+                diffused[1:, :] += alpha*moved[:-1, :]
+                diffused[:-1, :] += alpha*moved[1:, :]
+                diffused[:, 1:] += alpha*moved[:, :-1]
+                diffused[:, :-1] += alpha*moved[:, 1:]
+                # Second half-step heating/cooling; trapezoidal time average.
+                theta = loss*diffused + gain*source
+                mean += (old+theta)*(dt/2)
+            daily += mean/24
+        history.append(daily.tolist())
+    return history
+
+ 

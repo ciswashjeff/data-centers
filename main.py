@@ -82,6 +82,11 @@ supplyHistory = []   # total power supply at each step
 weatherHistory = []  # weather state (currState) at each step
 tempHistory = []  # temp at each step
 
+# UPDATED: Pollution simulation inputs
+powerHistory = []
+windSpeedHistory = []
+windDirHistory = []
+currWindDir = "E"
 # ADDED (GUI): one list per heat map type; entry [step] is a 2D array (same shape as `state`).
 # Fill these with your simulation outputs, e.g. waterHeatMaps = calculateWaterHeatMaps(PG, powerInfo, steps)
 airHeatMaps = []
@@ -106,6 +111,26 @@ for i in range(steps):
     weatherHistory.append(currState)
     tempHistory.append(temp)
 
+    # UPDATED: Record post-blackout power and daily wind speed.
+    powerHistory.append(powerInfo.copy())
+    windSpeedHistory.append(currAvgSpeed)
+    
+    # UPDATED: Generate shared hourly wind directions using existing weather function.
+    directions = []
+    for hour in range(24):
+        currWindDir = func.nextWindDir(currWindDir)
+        directions.append(currWindDir)
+    windDirHistory.append(directions)
+
+# UPDATED: Daily mean CO2 mass (tonnes/cell), history[day][row][col].
+airHeatMaps = func.runAirPollutionSim(
+    PG, powerHistory, state, windSpeedHistory, windDirHistory
+)
+
+# UPDATED: Daily mean excess temperature (C), history[day][row][col].
+heatHeatMaps = func.runHeatPollutionSim(
+    PG, powerHistory, state, windSpeedHistory, windDirHistory, tempHistory
+)
 
 """
 Run the water pollution simulation (waterPollutionSim.py, same directory).
@@ -140,3 +165,5 @@ def runGUI():
             temperature=temp)
 
 runGUI()
+
+ 
