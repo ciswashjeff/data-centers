@@ -7,7 +7,8 @@ import networkx as nx
 import weatherGen
 import os
 import numexpr as ne
-
+import geopands as gpd
+from math import floor
 climateData = None
 
 def loadInitialState(filename):
@@ -501,5 +502,80 @@ def runHeatPollutionSim(PG, powerHistory, grid, windSpeedHistory,
             daily += mean/24
         history.append(daily.tolist())
     return history
+def addSubstationsToGrid(county, PG, csv_file="substations.csv", seed=42):
+    """
+    Add CSV substations as NetworkX nodes.
+
+    Keeps records with voltage and valid coordinates. Existing substation
+    classifications are preserved; missing ones are randomly assigned
+    'distribution' or 'transmission'. Returns added node IDs.
+    """
+    """
+    if not csv_file.is_file():
+        raise FileNotFoundError(f"Could not find substation CSV: {csv_file}")
+    """
+    data = pd.read_csv(csv_file)
+    required = {"@id", "@lat", "@lon", "substation", "voltage"}
+    missing = required.difference(data.columns)
+    if missing:
+        raise ValueError("CSV missing columns: " + ", ".join(sorted(missing)))
+
+    rng = random.Random(seed)
+    rows, cols = county["shape"]
+    left, bottom, cell_m = county["left"], county["bottom"], county["cell_m"]
+
+    # Convert longitude/latitude to the projected county coordinate system.
+    lat = pd.to_numeric(data["@lat"], errors="coerce")
+    lon = pd.to_numeric(data["@lon"], errors="coerce")
+    valid = lat.notna() & lon.notna()
+    data = data.loc[valid].copy()
+    lat, lon = lat.loc[valid], lon.loc[valid]
+
+    if data.empty:
+        return []
+
+    points = gpd.GeoSeries(
+        gpd.points_from_xy(lon, lat),
+        index=data.index,
+        crs="EPSG:4326",
+    ).to_crs(county["crs"])
+
+    added_nodes = []
+
+    for index, sub in data.iterrows():
+        voltage = sub["voltage"]
+        if pd.isna(voltage) or not str(voltage).strip():
+            continue
+        voltage = max(
+            int(v.strip())
+            for v in str(voltage).split(";")
+            if v.strip())
+        classification = sub["substation"]
+        if pd.isna(classification) or not str(classification).strip():
+            classification = rng.choice(["distribution", "transmission"])
+        else:
+            classification = str(classification).strip().lower()
+
+        x, y = points.loc[index].x, points.loc[index].y
+        col = floor((x - left) / cell_m)
+        row = floor((y - bottom) / cell_m)
+
+        # Ignore substations outside the rectangular model grid.
+        if not (0 <= row < rows and 0 <= col < cols):
+            continue
+
+        node_id = (int(col), int(row))
+
+        PG.add_node(
+            node_id,
+            status="online",
+            type="substation",
+            voltage=str(voltage).strip(),
+            substation=str(classification)
+        )
+
+        added_nodes.append(node_id)
+
+    return added_nodes
 
  
