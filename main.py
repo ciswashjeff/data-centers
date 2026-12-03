@@ -6,8 +6,8 @@ import matplotlib.animation as ani
 import networkx as nx
 import functions as func
 import numexpr as ne
-import gui 
-
+import gui
+import powerNetGenerator as png
 import waterPollutionSim as wps
 #import airPollutionSim as aps
 #import heatPollutionSim as hps
@@ -33,9 +33,12 @@ size = len(state)
 #for row in range(size):
     #for column in range(size):
         #records[(row, column)] = []
-        
+
 # Read in PowerGrid nodelist/edgelist and attribute table
-PG = func.loadPowerGrid('sample-data/sample_edgelist.csv', 'sample-data/sample_nodelist.csv')
+PG = func.loadPowerGrid(
+    "generated_edgelist.csv",
+    "generated_nodelist.csv"
+)
 attributeTable = pd.read_csv("sample-data/attributeTable.tsv", sep='\t').set_index('nodeType')
 edgeAttributeTable = pd.read_csv("sample-data/edgeAttributeTable.tsv", sep='\t').set_index('edgeType')
 
@@ -58,7 +61,7 @@ print(weatherMultiplierTable)
 '''
 def add_to_records(array, index):
     """
-    Store each value of a 2D array in records under the cordinatekey (row, col) at 
+    Store each value of a 2D array in records under the cordinatekey (row, col) at
     position of the index parameter in that key's list.
     """
     for (row, col), value in np.ndenumerate(array):
@@ -102,11 +105,11 @@ for i in range(steps):
     currState = func.nextWeatherState(currState, temp)
     currAvgSpeed = func.nextAvgWindSpeed(currAvgSpeed)
     powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
-    
+
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
         func.blackout(PG, importance)
         powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
-    
+
     supplyHistory.append(powerInfo['supply'].agg('sum'))
     weatherHistory.append(currState)
     tempHistory.append(temp)
@@ -114,7 +117,7 @@ for i in range(steps):
     # UPDATED: Record post-blackout power and daily wind speed.
     powerHistory.append(powerInfo.copy())
     windSpeedHistory.append(currAvgSpeed)
-    
+
     # UPDATED: Generate shared hourly wind directions using existing weather function.
     directions = []
     for hour in range(24):
@@ -165,5 +168,3 @@ def runGUI():
             temperature=temp)
 
 runGUI()
-
- 

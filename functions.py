@@ -21,12 +21,12 @@ def loadInitialState(filename):
             row = [int(v) for v in line.split(",")]
             state.append(row)
     return state
-    
+
 def loadPowerGrid(edgelist, nodelist):
     powerEdges = pd.read_csv(edgelist)
     powerNodes = pd.read_csv(nodelist).set_index("id")
     PG = nx.from_pandas_edgelist(powerEdges, source="source", target="target", edge_attr=True)
-    
+
     nodes = [n for n in PG.nodes]
     for col in powerNodes:
         listofType = list(powerNodes[col])
@@ -34,7 +34,7 @@ def loadPowerGrid(edgelist, nodelist):
         nx.set_node_attributes(PG, combinedList, col)
 
     return PG
-    
+
 def calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, wind, currState):
     """
     Calculate supply and demand for every node in the graph.
@@ -67,7 +67,7 @@ def calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultip
             "supply": float(supply),
             "demand": float(demand),
         }
-        
+
     nodePower = pd.DataFrame.from_dict(nodePower, orient='index')
 
     return nodePower
@@ -77,11 +77,11 @@ def nextAvgTemp(currTemp):
     Using the current average temperature for the day this function gives tomorrow's average temperature using a markov chain based on the current climate data.
 
     Args:
-        currTemp (float): Today's current temperature in celsius 
+        currTemp (float): Today's current temperature in celsius
 
     Returns:
         float: Tomorrow's average temperature in celsius
-    
+
     """
     global climateData
 
@@ -122,7 +122,7 @@ def nextWeatherState(currState, temperature):
 
     Returns:
         string: The weather for tomorrow described as 'Clear', 'Raining', 'Storm', 'Snowing', or 'Hail'
-    
+
     """
     MKWeather = pd.read_csv("markov_chains/markov_chain_weather.csv", index_col=0)
     currRow = MKWeather.loc[currState].to_list()
@@ -146,13 +146,13 @@ def nextWeatherState(currState, temperature):
 def nextAvgWindSpeed(currAvgSpeed):
     """
         Using the current average wind speed for the day this function gives tomorrow's average wind speed using a markov chain based on the current climate data.
-    
+
         Args:
-            currAvgSpeed (float): Today's current average wind speed in km/h 
-    
+            currAvgSpeed (float): Today's current average wind speed in km/h
+
         Returns:
             float: Tomorrow's average wind speed in km/h
-        
+
         """
     global climateData
 
@@ -192,7 +192,7 @@ def nextWindDir(currWindDir):
 
     Returns:
         string: The dominate wind direction for the current hour.
-    
+
     """
 
     MKWindDir = pd.read_csv("markov_chains/markov_chain_windDir.csv", index_col=0)
@@ -217,15 +217,15 @@ def initializeWeatherClimate(zipCode, startDate, endDate):
         Generates markov chains for weather, temperature, and wind speed based on the climate of a given location and time period.
         This function stores cached data in markov_chains/cached_climate_data.csv in the event that it is given the same parameters the next time it is called in order to decrease api calls.
         In the event it is called with different parameters than the last time it was called it will generate new cached data.
-    
+
         Args:
             zipCode (string): A US zipcode as a string.
             startDate (string): A date in the format 'yyyy-mm-dd' as a string.
             endDate (string): A date in the format 'yyyy-mm-dd' as a string.
-    
+
         Returns:
             int: returns 0 if successful
-        
+
         """
     global climateData
 
@@ -255,10 +255,10 @@ def initializeWeatherClimate(zipCode, startDate, endDate):
         climateData.to_csv(f)
 
     return 0 # Successfully exit the function
-    
+
 def blackout(PG, importance):
 	rankedList = []
-	
+
 	for i in importance:
 		nodeList = [n for n, attr in PG.nodes(data=True) if attr.get("type") == i and attr.get("status") == "online"]
 		if nodeList:
@@ -266,7 +266,7 @@ def blackout(PG, importance):
 	PG.nodes[rankedList[0]]['status'] = "offline"
 
 '''
-# Air and heat pollution 
+# Air and heat pollution
 # Existing NetworkX, power and weather functions are unchanged.
 '''
 from math import ceil, cos, exp, expm1, floor, pi, sin, sqrt
@@ -502,80 +502,116 @@ def runHeatPollutionSim(PG, powerHistory, grid, windSpeedHistory,
             daily += mean/24
         history.append(daily.tolist())
     return history
+
 def addSubstationsToGrid(county, PG, csv_file="substations.csv", seed=42):
     """
-    Add CSV substations as NetworkX nodes.
+    Read substations from a CSV file and add them to the power grid.
 
-    Keeps records with voltage and valid coordinates. Existing substation
-    classifications are preserved; missing ones are randomly assigned
-    'distribution' or 'transmission'. Returns added node IDs.
+    Substations without voltage are skipped.
+    Missing classifications are randomly assigned.
+    Multiple voltage values are reduced to the largest voltage.
     """
-    """
-    if not csv_file.is_file():
-        raise FileNotFoundError(f"Could not find substation CSV: {csv_file}")
-    """
+
+    import pandas as pd
+    import random
+    from math import floor
+    from pyproj import Transformer
+
+    # Read the CSV file
     data = pd.read_csv(csv_file)
-    required = {"@id", "@lat", "@lon", "substation", "voltage"}
-    missing = required.difference(data.columns)
-    if missing:
-        raise ValueError("CSV missing columns: " + ", ".join(sorted(missing)))
 
+    # Check that the required columns exist
+    required = ["@id", "@lat", "@lon", "substation", "voltage"]
+    for column in required:
+        if column not in data.columns:
+            raise ValueError(f"Missing required CSV column: {column}")
+
+    # Set up random classification assignment
     rng = random.Random(seed)
-    rows, cols = county["shape"]
-    left, bottom, cell_m = county["left"], county["bottom"], county["cell_m"]
 
-    # Convert longitude/latitude to the projected county coordinate system.
-    lat = pd.to_numeric(data["@lat"], errors="coerce")
-    lon = pd.to_numeric(data["@lon"], errors="coerce")
-    valid = lat.notna() & lon.notna()
-    data = data.loc[valid].copy()
-    lat, lon = lat.loc[valid], lon.loc[valid]
-
-    if data.empty:
-        return []
-
-    points = gpd.GeoSeries(
-        gpd.points_from_xy(lon, lat),
-        index=data.index,
-        crs="EPSG:4326",
-    ).to_crs(county["crs"])
+    # Convert geographic coordinates to the county's projected CRS
+    transformer = Transformer.from_crs(
+        "EPSG:4326",
+        county["crs"],
+        always_xy=True
+    )
 
     added_nodes = []
 
-    for index, sub in data.iterrows():
-        voltage = sub["voltage"]
-        if pd.isna(voltage) or not str(voltage).strip():
+    for _, item in data.iterrows():
+
+        # Read and validate coordinates
+        try:
+            latitude = float(item["@lat"])
+            longitude = float(item["@lon"])
+
+            if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+                continue
+
+        except (ValueError, TypeError):
             continue
-        voltage = max(
-            int(v.strip())
-            for v in str(voltage).split(";")
-            if v.strip())
-        classification = sub["substation"]
-        if pd.isna(classification) or not str(classification).strip():
-            classification = rng.choice(["distribution", "transmission"])
+
+        # Skip substations without voltage
+        if pd.isna(item["voltage"]):
+            continue
+
+        # Keep only the largest voltage value
+        try:
+            voltage = max(
+                int(v.strip())
+                for v in str(item["voltage"]).split(";")
+                if v.strip()
+            )
+        except (ValueError, TypeError):
+            continue
+
+        # Read the substation classification
+        classification = item["substation"]
+
+        if pd.isna(classification) or str(classification).strip() == "":
+            classification = rng.choice(
+                ["distribution", "transmission"]
+            )
         else:
             classification = str(classification).strip().lower()
 
-        x, y = points.loc[index].x, points.loc[index].y
-        col = floor((x - left) / cell_m)
-        row = floor((y - bottom) / cell_m)
+        # Convert coordinates to the projected grid coordinate system
+        x, y = transformer.transform(longitude, latitude)
 
-        # Ignore substations outside the rectangular model grid.
+        # Determine the EnviroGrid row and column
+        col = floor((x - county["left"]) / county["cell_m"])
+        row = floor((y - county["bottom"]) / county["cell_m"])
+
+        # Skip substations outside the grid
+        rows, cols = county["shape"]
+
         if not (0 <= row < rows and 0 <= col < cols):
             continue
 
-        node_id = (int(col), int(row))
+        # Use the same node ID format as the other grid nodes
+        node_id = (col, row)
 
+        # Determine the power grid node type
+        if classification in ["transmission", "generation"]:
+            node_type = "tsub"
+        else:
+            node_type = "dsub"
+
+        # Add the substation to the graph
         PG.add_node(
             node_id,
             status="online",
-            type="substation",
-            voltage=str(voltage).strip(),
-            substation=str(classification)
+            type=node_type,
+            Type="substation",
+            voltage=voltage,
+            substation=classification,
+            row=row,
+            col=col,
+            latitude=latitude,
+            longitude=longitude
         )
 
         added_nodes.append(node_id)
 
+    # Return the added substation nodes
     return added_nodes
-
- 
