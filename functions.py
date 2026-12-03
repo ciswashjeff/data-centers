@@ -293,7 +293,7 @@ PLANT_ATTRIBUTES = {
     "solar":                (0.240, 0.000, 1.00, 0.00),
     "biomass":              (0.584, None,  0.30, 0.40),
     "geothermal":          (0.659, None,  0.12, 0.20),
-    "landfill_gas":        (0.584, None,  0.30, 0.40),
+    "landfill_gas":        (0.584, 0.592, 0.30, 0.40),
     "thermal":             (0.587, 0.437, 0.50, 0.40),
     "datacenter":          (None,  0.000, None, 0.80),
     "tsub":                (None,  0.000, 1.00, 0.00),

@@ -29,7 +29,7 @@ import networkx as nx
 import matplotlib.patheffects as pe  # (no matplotlib.use(): we embed the Qt canvas directly, leaving main.py's pyplot backend alone)
 from matplotlib import colormaps
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.colors import ListedColormap, LogNorm, Normalize, to_hex
+from matplotlib.colors import ListedColormap, LogNorm, Normalize, PowerNorm, to_hex
 from matplotlib.figure import Figure
 
 from PyQt6.QtCore import Qt, QPointF, QRect, QTimer, QVariantAnimation
@@ -222,6 +222,9 @@ class SimulationModel:
     def norm(self, var):
         """Colour normalisation for a heatmap tab (log or linear)."""
         lo, hi = self.value_range(var)
+        if var in ("air", "heat"):
+            return PowerNorm(gamma=0.25, vmin=0, vmax=hi if hi > 0 else 1, clip=True)
+                
         if HEATMAP_LOG.get(var, False):
             return LogNorm(vmin=lo, vmax=hi if hi > lo else lo * 10, clip=True)
         return Normalize(vmin=lo, vmax=hi if hi > lo else lo + 1)
@@ -345,7 +348,9 @@ class GridView(FigureCanvas):
         # CHANGED: grid lines are now each cell's own border (black), drawn at sub-pixel
         # accuracy; the old ax.grid() lines were snapped to pixels and some vanished.
         mesh_kw = dict(edgecolors="black", linewidth=1.0, antialiased=True)
-
+        if self.var in ("air", "heat"):
+                    mesh_kw = dict(edgecolors="black", linewidth=1.0, antialiased=True)
+        
         if self.var is None:
             data = np.ma.masked_where(m.state_array < 0, m.state_array)
             ax.pcolormesh(x_edges, y_edges, data, cmap=self.base_cmap, vmin=0, vmax=2, **mesh_kw)
@@ -384,9 +389,17 @@ class GridView(FigureCanvas):
         for node, d in PG.nodes(data=True):
             by_type.setdefault(node_type_of(d), []).append(node)
         for t, nodes in by_type.items():
-            marker, color = self.model.node_styles[t]
-            ax.scatter([pos[n][0] for n in nodes], [pos[n][1] for n in nodes], marker=marker,
-                       s=170, c=color, edgecolors="white", linewidths=1.2, zorder=3)
+            marker, color = self.model.node_styles.get(t, ("o", DEFAULT_NODE_COLOR))
+            ax.scatter(
+                            [pos[n][0] for n in nodes],
+                            [pos[n][1] for n in nodes],
+                            marker=marker,
+                            s=45 if self.var in ("air", "heat") else 170,
+                            facecolors="none" if self.var in ("air", "heat") else color,
+                            edgecolors="white",
+                            linewidths=1.2,
+                            zorder=3
+                        )
         ax.set_xlim(-0.5, self.model.cols - 0.5)   # CHANGED
         ax.set_ylim(self.model.rows - 0.5, -0.5)   # CHANGED
 
