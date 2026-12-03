@@ -5,8 +5,9 @@ and data centers on the Washington County grid. See ASSUMPTIONS.md.
 Main entry point (all that main.py needs):
     waterHeatMaps = runWaterPollutionSim(PG, powerInfo, steps)
 
-  PG         networkx power grid; node ids are (row, column) tuples on the county
-             grid and each node has a "Type" attribute
+  PG         networkx power grid; node ids are (col, row) tuples (or their string form,
+             e.g. "(12, 34)") on the county grid and each node has a "Type" attribute
+             (CHANGED: was documented as (row, column); ids are (col, row) everywhere now)
   powerInfo  dict-like: node -> power in MW (as from func.calculateNodePower)
   steps      number of days
 
@@ -22,6 +23,7 @@ Everything is read from / written to the folder containing this file. The first
 call creates waterway_mask.csv (needs internet and: rasterio shapely pyproj
 geopandas pygris pynhd). Later calls reuse that file; delete it to rebuild.
 """
+import ast   # CHANGED: parse node ids safely (replaces eval)
 from pathlib import Path
 
 import numpy as np
@@ -32,7 +34,11 @@ GRID_FILE = "0_3_mile_A_minus1_flipped.csv"
 WATER_FILE = "waterway_mask.csv"
 # CONFIRM: map each PG node Type to a pollution source type ("power_station",
 # "substation" or "data_center"). Node types not listed here are ignored.
-WATER_TYPE_MAP = {"Coal": "power_station", "Substation": "substation", "DataCenter": "data_center"}
+# CHANGED: "tsub" and "dsub" (the transmission / distribution substation types written by
+# powerNetGenerator.py) added as substations. The old "Substation" key matched none of them.
+# Other plant types (gas, nuclear, ...) are still ignored here - add them if they should pollute water.
+WATER_TYPE_MAP = {"Coal": "power_station", "Substation": "substation", "tsub": "substation",
+                  "dsub": "substation", "DataCenter": "data_center"}
 
 CELL_M = 1609.344 * 0.3                # 0.3 mile in metres
 DAY = 86400                            # seconds
@@ -111,7 +117,8 @@ def _nodePower(powerInfo, node):
 def sourcesFromPowerGrid(PG, powerInfo, typeMap, typeAttr="Type"):
     """
     Turn a networkx power grid into the sources list.
-    PG         graph whose node ids are (row, column) tuples
+    PG         graph whose node ids are (col, row) tuples or strings like "(12, 34)"
+               (CHANGED: was (row, column))
     powerInfo  node -> MW (dict/Series) or a DataFrame indexed by node with
                'supply'/'demand' columns. Negative values are made positive.
     typeMap    PG node type -> "power_station" / "substation" / "data_center".
@@ -121,17 +128,24 @@ def sourcesFromPowerGrid(PG, powerInfo, typeMap, typeAttr="Type"):
     lookup = {_norm(k): v for k, v in typeMap.items()}
     sources, unmatched = [], set()
     for node, data in PG.nodes(data=True):
-        t = data.get(typeAttr)
+        # CHANGED: the generated graph stores the type under lowercase "type", but this looked
+        # only for "Type", so every node was None and no source was found (all-zero water maps).
+        t = data.get(typeAttr, data.get("type"))
         kind = lookup.get(_norm(t))
         if kind is None:
             unmatched.add(t)
             continue
         mw = _nodePower(powerInfo, node)
-        sources.append((kind, int(node[0]), int(node[1]), mw))
+        # CHANGED: node ids are (col, row), but `sources` stays (type, row, col, power) because
+        # simulate() indexes the grid as grid[row, col]. Reading the id as (row, col) put sources
+        # on the transposed cell or past the grid edge. ast.literal_eval replaces eval (same result
+        # for "(12, 34)", no code execution) and also accepts real tuples.
+        cell = ast.literal_eval(node) if isinstance(node, str) else node
+        sources.append((kind, int(cell[1]), int(cell[0]), mw))
 
     print(f"[water] {len(sources)} pollution sources, total {sum(s[3] for s in sources):.1f} MW")
     for s in sources:
-        print(f"[water]   {s[0]:13s} at ({s[1]},{s[2]})  {s[3]:.2f} MW")
+        print(f"[water]   {s[0]:13s} at (row {s[1]}, col {s[2]})  {s[3]:.2f} MW")   # CHANGED: label the order
     if unmatched:
         print(f"[water] node types ignored (not in WATER_TYPE_MAP): {sorted(map(str, unmatched))}")
     if not sources or all(s[3] == 0 for s in sources):
@@ -187,7 +201,7 @@ def simulate(grid, sources, steps, water):
     load = np.zeros(n)
     for kind, row, col, mw in sources:
         if not (0 <= row < H and 0 <= col < W and grid[row, col] >= 0):
-            print(f"[water] skipping source at ({row},{col}): outside the county grid")
+            print(f"[water] skipping source at (row {row}, col {col}): outside the county grid")   # CHANGED: label the order
             continue
         load[pos[ri[row, col] * W + ci[row, col]]] += mw * 24 * KG_PER_MWH[kind]
 

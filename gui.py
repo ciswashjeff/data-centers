@@ -15,6 +15,7 @@ Until the air/heat/water heat map lists are filled, the heatmap
 and the top graph show "No data yet".
 """
 
+import ast
 import csv
 import itertools
 import math
@@ -46,7 +47,7 @@ from PyQt6.QtWidgets import (
 # --- weather / temperature readout (top-left). Change these in code. ---
 # The temperature comes from main.py (testTemp); the condition is the weather
 # state recorded at each step (currState).
-TEMPERATURE_UNIT = "°F"      # CONFIRM: unit of testTemp in main.py
+TEMPERATURE_UNIT = "°C"      # CONFIRM: unit of testTemp in main.py
 WIND_MPH = None              # set a number to show wind in the readout (None hides it)
 WEATHER_ICONS = {"Clear": "☀", "Cloudy": "☁", "Rain": "🌧", "Storm": "⛈"}  # unknown states get no icon
 
@@ -70,14 +71,38 @@ HEATMAP_LOG = {"water": True}
 LOG_DECADES = 6
 
 # --- network styling ---
-NODE_TYPE_ATTR = "Type"          # node attribute (see nx.get_node_attributes(PG, "Type"))
+NODE_TYPE_ATTRS = ("type", "Type")   # CHANGED: node attribute names tried in order (powerNetGenerator.py writes "type")
+
+# CHANGED: powerNetGenerator.py now writes EVERY node id as (col, row) with the row being the
+# top-down index into the flipped EnviroGrid, so no per-type conversion is needed
+# (ARRAY_INDEX_TYPES = None). Regenerate generated_nodelist.csv / generated_edgelist.csv with the
+# new generator first. For files made by the OLD generator use
+#   ARRAY_INDEX_TYPES = {"urban", "suburban"}  (their rows are top-down; all other types are
+#   (col, row) with the row counted from the south and are flipped when GENERATOR_ROWS_FROM_SOUTH)
+#   and ID_ORDER = "col_row" for residential ids made after the findCluster fix, "row_col" before it.
+ARRAY_INDEX_TYPES = None
+GENERATOR_ROWS_FROM_SOUTH = True            # only used when ARRAY_INDEX_TYPES is a set
+ID_ORDER = "col_row"                        # ids are (col, row); "row_col" only for very old files
 EDGE_TYPE_ATTRS = ("edgeType", "Type", "type")   # edge attribute names tried in order (CONFIRM)
 # Marker per node type. Optionally read it from a column of attributeTable instead:
 NODE_MARKER_COLUMN = None        # e.g. "marker" if attributeTable has such a column
-NODE_MARKERS = {}                # e.g. {"Substation": "s", "House": "o"}; matplotlib markers
-AUTO_MARKERS = ["o", "s", "^", "*"]   # used for any type without an assigned marker
+# CHANGED: one UNIQUE marker per node type (previously 4 shapes were cycled over 12 types, so e.g.
+# datacenter and suburban were both squares). Supported markers: o s ^ v < > D d p h 8 * P X
+NODE_MARKERS = {
+    "coal": "o", "gas": "p", "nuclear": "h", "solar": "D", "wind": "P",
+    "hydroelectric": "X", "thermal": "8",
+    "tsub": "^", "dsub": "v", "datacenter": "s",
+    "urban": "*", "suburban": "d",   # CHANGED: suburban was "<" (a triangle); "d" = thin diamond, used by no other type
+}
+# CHANGED: shapes handed out, in order, to any type not listed above (never a shape already in use)
+AUTO_MARKERS = ["o", "s", "^", "v", "<", ">", "D", "d", "p", "h", "8", "*", "P", "X"]
 # Power plant types get their own color (type -> color). Everything else is DEFAULT.
-POWER_PLANT_COLORS = {}          # e.g. {"Coal": "#000000", "Solar": "#F0E442", "Wind": "#56B4E9"}
+POWER_PLANT_COLORS = {           # CHANGED: Okabe-Ito colours for the types powerNetGenerator.py creates
+    "coal": "#000000", "gas": "#D55E00", "nuclear": "#CC79A7", "solar": "#F0E442",
+    "wind": "#56B4E9", "hydroelectric": "#0072B2", "thermal": "#E69F00",
+}
+# CHANGED: tsub and dsub are both triangles, so they get clearly different colours (dark vs light purple/pink)
+SUBSTATION_COLORS = {"tsub": "#6A3D9A", "dsub": "#FF8CC8"}
 DEFAULT_NODE_COLOR = "#222222"
 EDGE_STYLES = {                  # edge type -> (label, linewidth, linestyle)  (CONFIRM meanings)
     "ehv": ("ehv", 3.0, "-"),
@@ -127,6 +152,9 @@ class SimulationModel:
         self._agg_cache = {}
         self._range_cache = {}
         self.node_styles = self._build_node_styles()
+        self.node_pos = {n: node_xy(n, d, self.rows) for n, d in PG.nodes(data=True)}   # CHANGED
+        self.report_node_positions()
+        self.check_residential_types()   # CHANGED
 
     def weather_at(self, step):
         if step < len(self.weather_history):
@@ -205,12 +233,67 @@ class SimulationModel:
         return out
 
     # ---- network ----
+    def report_node_positions(self):
+        """CHANGED: one-off console check of where each node type lands on the grid.
+        Residential nodes should sit on cells with value 1/2 and the others inside the
+        county (value >= 0). The last column shows the same count if the vertical
+        convention were the other way round, to help pick GENERATOR_ROWS_FROM_SOUTH."""
+        def cell_value(x, y):
+            r, c = int(round(y)), int(round(x))
+            return self.state_array[r, c] if 0 <= r < self.rows and 0 <= c < self.cols else -1
+        by_type = {}
+        for n, d in self.PG.nodes(data=True):
+            by_type.setdefault(node_type_of(d), []).append((n, d))
+        print("[network] node placement (inside county / total):")
+        for t, items in sorted(by_type.items(), key=lambda kv: str(kv[0])):
+            inside = sum(cell_value(*self.node_pos[n]) >= 0 for n, _ in items)
+            line = f"  {str(t):14s} {inside:4d} / {len(items):<4d}"
+            if ARRAY_INDEX_TYPES is not None and t not in ARRAY_INDEX_TYPES:
+                alt = 0
+                for n, _ in items:
+                    a, b = ast.literal_eval(n) if isinstance(n, str) else n
+                    x, y = (a, b) if ID_ORDER == "col_row" else (b, a)
+                    alt += cell_value(x, y if GENERATOR_ROWS_FROM_SOUTH else self.rows - 1 - y) >= 0
+                line += f"   (other vertical convention: {alt})"
+            print(line)
+
+    def check_residential_types(self):
+        """CHANGED: console check that every urban/suburban node sits on a grid cell of the same
+        kind (EnviroGrid: 1 = suburban, 2 = urban). A mismatch means the node list does not match
+        this grid (e.g. it was generated with swapped labels) rather than a drawing problem."""
+        expected = {"suburban": 1, "urban": 2}
+        bad = {"suburban": [], "urban": []}
+        total = {"suburban": 0, "urban": 0}
+        for n, d in self.PG.nodes(data=True):
+            t = node_type_of(d)
+            if t not in expected:
+                continue
+            x, y = self.node_pos[n]
+            r, c = int(round(y)), int(round(x))
+            value = self.state_array[r, c] if 0 <= r < self.rows and 0 <= c < self.cols else None
+            total[t] += 1
+            if value != expected[t]:
+                bad[t].append((n, value))
+        for t in expected:
+            line = f"[network] {t}: {total[t] - len(bad[t])} of {total[t]} nodes sit on a {t} cell"
+            if bad[t]:
+                shown = ", ".join(f"{n} on value {v}" for n, v in bad[t][:5])
+                line += f"  <-- {len(bad[t])} MISMATCH, e.g. {shown}"
+            print(line)
+        if bad["urban"] or bad["suburban"]:
+            print("[network] Residential node types disagree with the grid. If almost every urban node is on "
+                  "value 1 and every suburban node on value 2 the node list has swapped labels; regenerate it "
+                  "with the current powerNetGenerator.py.")
+
     def _build_node_styles(self):
         """node type -> (marker, color)."""
         types = sorted(
-            {d.get(NODE_TYPE_ATTR) for _, d in self.PG.nodes(data=True)}, key=str
+            {node_type_of(d) for _, d in self.PG.nodes(data=True)}, key=str
         )
-        auto = itertools.cycle(AUTO_MARKERS)
+        # CHANGED: reserve the explicitly assigned shapes first so auto-assigned ones never repeat them
+        used = {NODE_MARKERS[t] for t in types if t in NODE_MARKERS}
+        free = [m for m in AUTO_MARKERS if m not in used]
+        auto = itertools.chain(free, itertools.cycle(AUTO_MARKERS))   # cycle only if we run out
         styles = {}
         for t in types:
             marker = NODE_MARKERS.get(t)
@@ -220,7 +303,7 @@ class SimulationModel:
                 marker = self.attributeTable.loc[t, NODE_MARKER_COLUMN]
             if marker is None:
                 marker = next(auto)
-            styles[t] = (marker, POWER_PLANT_COLORS.get(t, DEFAULT_NODE_COLOR))
+            styles[t] = (marker, POWER_PLANT_COLORS.get(t, SUBSTATION_COLORS.get(t, DEFAULT_NODE_COLOR)))
         return styles
 
 
@@ -290,17 +373,19 @@ class GridView(FigureCanvas):
         PG, ax = self.model.PG, self.ax
         outline = [pe.withStroke(linewidth=4, foreground="white")]
 
+        pos = self.model.node_pos   # CHANGED: positions computed once, see node_xy()
+
         for u, v, d in PG.edges(data=True):
             _, lw, ls = EDGE_STYLES.get(edge_type_of(d), ("", 1.5, "-"))
-            ax.plot([u[1], v[1]], [u[0], v[0]], color="black", linewidth=lw,
-                    linestyle=ls, zorder=2, path_effects=outline)
+            ax.plot([pos[u][0], pos[v][0]], [pos[u][1], pos[v][1]], color="black",
+                    linewidth=lw, linestyle=ls, zorder=2, path_effects=outline)
 
         by_type = {}
         for node, d in PG.nodes(data=True):
-            by_type.setdefault(d.get(NODE_TYPE_ATTR), []).append(node)
+            by_type.setdefault(node_type_of(d), []).append(node)
         for t, nodes in by_type.items():
             marker, color = self.model.node_styles[t]
-            ax.scatter([n[1] for n in nodes], [n[0] for n in nodes], marker=marker,
+            ax.scatter([pos[n][0] for n in nodes], [pos[n][1] for n in nodes], marker=marker,
                        s=170, c=color, edgecolors="white", linewidths=1.2, zorder=3)
         ax.set_xlim(-0.5, self.model.cols - 0.5)   # CHANGED
         ax.set_ylim(self.model.rows - 0.5, -0.5)   # CHANGED
@@ -309,6 +394,27 @@ class GridView(FigureCanvas):
 # =============================================================================
 # LEGEND WIDGETS
 # =============================================================================
+
+def node_type_of(data):
+    """CHANGED: node type from a node's attribute dict (tries NODE_TYPE_ATTRS in order)."""
+    for key in NODE_TYPE_ATTRS:
+        if key in data:
+            return data[key]
+    return None
+
+
+def node_xy(node, data, rows):
+    """CHANGED: plot position (x, y) of a node = (grid column, grid row) of its cell.
+    Handles the two id conventions described at ARRAY_INDEX_TYPES. Ids stored as
+    text, e.g. "(12, 17)", are parsed too."""
+    if isinstance(node, str):
+        node = ast.literal_eval(node)
+    a, b = float(node[0]), float(node[1])
+    x, y = (a, b) if ID_ORDER == "col_row" else (b, a)          # x = column, y = row
+    if ARRAY_INDEX_TYPES is None or node_type_of(data) in ARRAY_INDEX_TYPES:
+        return (x, y)                                  # row already top-down
+    return (x, rows - 1 - y if GENERATOR_ROWS_FROM_SOUTH else y)   # row counted from the south
+
 
 def edge_type_of(data):
     """Edge type from an edge's attribute dict (tries EDGE_TYPE_ATTRS in order)."""
@@ -373,15 +479,49 @@ class SymbolKeyWidget(QWidget):
         self.setMinimumHeight(68)
         self.nodes = [(str(t), mk, col) for t, (mk, col) in model.node_styles.items()]
         self.edges = [(lbl, lw, ls) for (lbl, lw, ls) in EDGE_STYLES.values()]
+        # CHANGED: the key was cut off at the bottom with this many types; reserve a row per
+        # 3 types (the narrowest layout) plus the edge-style row.
+        self.setMinimumHeight(18 * math.ceil(len(self.nodes) / 3) + 48)
 
     @staticmethod
     def _marker_polygon(marker, c, r):
+        """CHANGED: polygon for every supported marker (None = circle) so the key matches the map."""
+        def regular(n, start_deg, rad=r):
+            return QPolygonF([QPointF(c.x() + rad * math.cos(math.radians(start_deg + k * 360 / n)),
+                                      c.y() + rad * math.sin(math.radians(start_deg + k * 360 / n)))
+                              for k in range(n)])
+        def plus(rot_deg):
+            w, h = r * 0.38, r * 1.15
+            pts = [(-w, -h), (w, -h), (w, -w), (h, -w), (h, w), (w, w),
+                   (w, h), (-w, h), (-w, w), (-h, w), (-h, -w), (-w, -w)]
+            ca, sa = math.cos(math.radians(rot_deg)), math.sin(math.radians(rot_deg))
+            return QPolygonF([QPointF(c.x() + x * ca - y * sa, c.y() + x * sa + y * ca) for x, y in pts])
         if marker == "s":
             return QPolygonF([QPointF(c.x() - r, c.y() - r), QPointF(c.x() + r, c.y() - r),
                               QPointF(c.x() + r, c.y() + r), QPointF(c.x() - r, c.y() + r)])
         if marker == "^":
-            return QPolygonF([QPointF(c.x(), c.y() - r), QPointF(c.x() + r, c.y() + r),
-                              QPointF(c.x() - r, c.y() + r)])
+            return regular(3, -90, r * 1.2)
+        if marker == "v":
+            return regular(3, 90, r * 1.2)
+        if marker == "<":
+            return regular(3, 180, r * 1.2)
+        if marker == ">":
+            return regular(3, 0, r * 1.2)
+        if marker == "D":
+            return regular(4, -90, r * 1.2)
+        if marker == "d":      # CHANGED: thin diamond
+            return QPolygonF([QPointF(c.x(), c.y() - r * 1.3), QPointF(c.x() + r * 0.75, c.y()),
+                              QPointF(c.x(), c.y() + r * 1.3), QPointF(c.x() - r * 0.75, c.y())])
+        if marker == "p":
+            return regular(5, -90, r * 1.1)
+        if marker == "h":
+            return regular(6, 0, r * 1.1)
+        if marker == "8":
+            return regular(8, 22.5, r * 1.05)
+        if marker == "P":
+            return plus(0)
+        if marker == "X":
+            return plus(45)
         if marker == "*":
             pts = []
             for i in range(10):

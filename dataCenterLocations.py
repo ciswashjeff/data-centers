@@ -87,13 +87,6 @@ def addDataCenters(
             node_id,
             type="datacenter",
             status="online",
-            Name=center["ProjectName"],
-            ProjectID=center["ProjectID"],
-            Latitude=float(center["Latitude"]),
-            Longitude=float(center["Longitude"]),
-            row=int(row),
-            col=int(col),
-            PermitStatus=center["PermitStatus"]
         )
 
     return PG

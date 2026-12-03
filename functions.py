@@ -25,13 +25,21 @@ def loadInitialState(filename):
 def loadPowerGrid(edgelist, nodelist):
     powerEdges = pd.read_csv(edgelist)
     powerNodes = pd.read_csv(nodelist).set_index("id")
-    PG = nx.from_pandas_edgelist(powerEdges, source="source", target="target", edge_attr=True)
+    PG = nx.from_pandas_edgelist(powerEdges, source="source", target="target", edge_attr=None)
+    
+    print(powerNodes)
 
-    nodes = [n for n in PG.nodes]
+    # CHANGED: node attributes are now assigned BY NODE ID. Before, they were assigned by position:
+    #     nodes = [n for n in PG.nodes]; dict(zip(nodes, list(powerNodes[col])))
+    # PG.nodes is ordered by first appearance in the EDGE list, but powerNodes is in NODELIST order,
+    # so the two orders differ and every node received another node's type/status/voltage
+    # (e.g. urban nodes sitting on suburban cells, and calculateNodePower using the wrong type).
+    # It also silently dropped nodes that appear in no edge.
+    # add_nodes_from keeps nodes without any edge; node ids stay the strings read from the CSV,
+    # e.g. "(col, row)".
+    PG.add_nodes_from(powerNodes.index)
     for col in powerNodes:
-        listofType = list(powerNodes[col])
-        combinedList = dict(zip(nodes, listofType))
-        nx.set_node_attributes(PG, combinedList, col)
+        nx.set_node_attributes(PG, powerNodes[col].to_dict(), col)
 
     return PG
 
@@ -51,7 +59,7 @@ def calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultip
         # Look up supply and demand values
         # Returns 0 if the type is not found
         if PG.nodes[node]["status"] == "online":
-            if nodeType in ["solar", "wind", "hydroelectric", "nuclear", "thermal", "datacenter", "coal", "natural_gas_combined", "natural_gas_turbine", "oil", "biomass", "geothermal", "landfill_gas"]:
+            if nodeType in ["solar", "wind", "hydroelectric", "nuclear", "thermal", "coal", "gas"]:
                 supply = attributeTable.at[nodeType, 'baseSupply'] * ne.evaluate(ambientMultiplierTable.at[nodeType, 'temp']) * ne.evaluate(ambientMultiplierTable.at[nodeType, 'wind']) * weatherMultiplierTable.at[nodeType, currState]
                 demand = attributeTable.at[nodeType, 'baseDemand'] * ne.evaluate(ambientMultiplierTable.at[nodeType, 'temp']) * ne.evaluate(ambientMultiplierTable.at[nodeType, 'wind']) * weatherMultiplierTable.at[nodeType, currState]
             else:
@@ -322,13 +330,17 @@ def pollution_coefficients(PG, node):
         kind = str(data["fuel"]).strip().lower()
     return PLANT_ATTRIBUTES.get(kind, (None, None, 1.0, 0.0))
 
-# Input: node ID such as "(10, 15)" or (10, 15).
-# Output: (row, col), both integers; does not modify the graph.
+# Input: node ID such as "(10, 15)" or (10, 15), written as (col, row).
+# Output: (row, col), both integers, i.e. the order numpy arrays are indexed in;
+# does not modify the graph.
+# CHANGED: node IDs are (col, row) everywhere now (see powerNetGenerator.py). This function used
+# to read the ID as (row, col), so a node with col >= 125 raised "IndexError: index 125 is out of
+# bounds for axis 0 with size 125" and the others were placed on the transposed cell.
 def pollution_cell(node):
     if isinstance(node, str):
-        row, col = node.strip().strip("()").split(",")
+        col, row = node.strip().strip("()").split(",")
         return int(row), int(col)
-    return node
+    return int(node[1]), int(node[0])
 
 # Inputs: graph, node, electrical supply (W), time (h).
 # Output: CO2 tonnes, or None if the rate is unknown.
@@ -502,116 +514,3 @@ def runHeatPollutionSim(PG, powerHistory, grid, windSpeedHistory,
             daily += mean/24
         history.append(daily.tolist())
     return history
-
-def addSubstationsToGrid(county, PG, csv_file="substations.csv", seed=42):
-    """
-    Read substations from a CSV file and add them to the power grid.
-
-    Substations without voltage are skipped.
-    Missing classifications are randomly assigned.
-    Multiple voltage values are reduced to the largest voltage.
-    """
-
-    import pandas as pd
-    import random
-    from math import floor
-    from pyproj import Transformer
-
-    # Read the CSV file
-    data = pd.read_csv(csv_file)
-
-    # Check that the required columns exist
-    required = ["@id", "@lat", "@lon", "substation", "voltage"]
-    for column in required:
-        if column not in data.columns:
-            raise ValueError(f"Missing required CSV column: {column}")
-
-    # Set up random classification assignment
-    rng = random.Random(seed)
-
-    # Convert geographic coordinates to the county's projected CRS
-    transformer = Transformer.from_crs(
-        "EPSG:4326",
-        county["crs"],
-        always_xy=True
-    )
-
-    added_nodes = []
-
-    for _, item in data.iterrows():
-
-        # Read and validate coordinates
-        try:
-            latitude = float(item["@lat"])
-            longitude = float(item["@lon"])
-
-            if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
-                continue
-
-        except (ValueError, TypeError):
-            continue
-
-        # Skip substations without voltage
-        if pd.isna(item["voltage"]):
-            continue
-
-        # Keep only the largest voltage value
-        try:
-            voltage = max(
-                int(v.strip())
-                for v in str(item["voltage"]).split(";")
-                if v.strip()
-            )
-        except (ValueError, TypeError):
-            continue
-
-        # Read the substation classification
-        classification = item["substation"]
-
-        if pd.isna(classification) or str(classification).strip() == "":
-            classification = rng.choice(
-                ["distribution", "transmission"]
-            )
-        else:
-            classification = str(classification).strip().lower()
-
-        # Convert coordinates to the projected grid coordinate system
-        x, y = transformer.transform(longitude, latitude)
-
-        # Determine the EnviroGrid row and column
-        col = floor((x - county["left"]) / county["cell_m"])
-        row = floor((y - county["bottom"]) / county["cell_m"])
-
-        # Skip substations outside the grid
-        rows, cols = county["shape"]
-
-        if not (0 <= row < rows and 0 <= col < cols):
-            continue
-
-        # Use the same node ID format as the other grid nodes
-        node_id = (col, row)
-
-        # Determine the power grid node type
-        if classification in ["transmission", "generation"]:
-            node_type = "tsub"
-        else:
-            node_type = "dsub"
-
-        # Add the substation to the graph
-        PG.add_node(
-            node_id,
-            status="online",
-            type=node_type,
-            Type="substation",
-            voltage=voltage,
-            substation=classification,
-            row=row,
-            col=col,
-            latitude=latitude,
-            longitude=longitude
-        )
-
-        added_nodes.append(node_id)
-
-    # Return the added substation nodes
-    return added_nodes

@@ -7,7 +7,7 @@ import networkx as nx
 import functions as func
 import numexpr as ne
 import gui
-import powerNetGenerator as png
+#import powerNetGenerator as png
 import waterPollutionSim as wps
 #import airPollutionSim as aps
 #import heatPollutionSim as hps
@@ -46,7 +46,7 @@ ambientMultiplierTable = pd.read_csv("sample-data/ambientMultiplierTable.csv").s
 weatherMultiplierTable = pd.read_csv("sample-data/weatherMultiplierTable.csv").set_index('type')
 
 # test outputs
-
+print("HEREIBU")
 print(PG)
 print(list(PG.edges(data=True)))
 print(list(PG.nodes(data=True)))
@@ -76,7 +76,7 @@ def add_to_records(array, index):
 SIMULATION
 """
 
-steps = 10
+steps = 365
 temp = 20
 currState = "Clear"
 currAvgSpeed = 5
@@ -107,7 +107,7 @@ for i in range(steps):
     powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
 
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
-        func.blackout(PG, importance)
+        #func.blackout(PG, importance)
         powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
 
     supplyHistory.append(powerInfo['supply'].agg('sum'))
