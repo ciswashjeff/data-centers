@@ -54,7 +54,13 @@ county = {
 substationLoc = func.addSubstationsToGrid(
     county, PG, csv_file="substations.csv", seed=42
 )
-
+# add data center
+PG = dcl.addDataCenters(
+    PG,
+    county_code="125",
+    side_miles=0.3,
+    permit_status=None
+)
 print(list(PG.nodes(data=True)))
 
 
