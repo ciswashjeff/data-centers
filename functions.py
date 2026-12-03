@@ -50,7 +50,7 @@ def calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultip
         # Look up supply and demand values
         # Returns 0 if the type is not found
         if PG.nodes[node]["status"] == "online":
-            if nodeType in ['solar','wind','hydroelectric','nuclear','thermal']:
+            if nodeType in ["solar", "wind", "hydroelectric", "nuclear", "thermal", "datacenter", "tsub", "dsub", "urban", "suburban", "coal", "natural_gas_combined", "natural_gas_turbine", "oil", "biomass", "geothermal", "landfill_gas"]:
                 supply = attributeTable.at[nodeType, 'baseSupply'] * ne.evaluate(ambientMultiplierTable.at[nodeType, 'temp']) * ne.evaluate(ambientMultiplierTable.at[nodeType, 'wind']) * weatherMultiplierTable.at[nodeType, currState]
                 demand = attributeTable.at[nodeType, 'baseDemand'] * ne.evaluate(ambientMultiplierTable.at[nodeType, 'temp']) * ne.evaluate(ambientMultiplierTable.at[nodeType, 'wind']) * weatherMultiplierTable.at[nodeType, currState]
             else:
