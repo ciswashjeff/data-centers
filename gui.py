@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 import networkx as nx
 
+import matplotlib.patches   # CHANGED: circle for the wind compass
 import matplotlib.patheffects as pe  # (no matplotlib.use(): we embed the Qt canvas directly, leaving main.py's pyplot backend alone)
 from matplotlib import colormaps
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
@@ -49,7 +50,9 @@ from PyQt6.QtWidgets import (
 # state recorded at each step (currState).
 TEMPERATURE_UNIT = "°C"      # CONFIRM: unit of testTemp in main.py
 WIND_MPH = None              # set a number to show wind in the readout (None hides it)
-WEATHER_ICONS = {"Clear": "☀", "Cloudy": "☁", "Rain": "🌧", "Storm": "⛈"}  # unknown states get no icon
+# CHANGED: added "Raining", "Snowing" and "Hail" (the states functions.nextWeatherState returns)
+WEATHER_ICONS = {"Clear": "☀", "Cloudy": "☁", "Rain": "🌧", "Raining": "🌧", "Storm": "⛈",
+                 "Snowing": "❄", "Hail": "🧊"}  # unknown states get no icon
 
 # --- simulation ---
 PLAY_INTERVAL_MS = 200       # animation speed
@@ -67,7 +70,7 @@ NO_DATA_COLOR = "#E6E6E6"    # value -1 (and missing heatmap data)
 HEATMAP_CMAPS = {"air": "cividis", "heat": "inferno", "water": "YlGnBu"}
 # Tabs drawn on a log colour scale (values spanning many orders of magnitude).
 # LOG_DECADES = how many powers of ten below the maximum are still coloured.
-HEATMAP_LOG = {"water": True}
+HEATMAP_LOG = {"water": True, "heat": True}   # CHANGED: heat added
 LOG_DECADES = 6
 
 # --- network styling ---
@@ -113,6 +116,14 @@ EDGE_STYLES = {                  # edge type -> (label, linewidth, linestyle)  (
 }
 
 GRAPH_COLORS = {"top": "#0072B2", "bottom": "#D55E00"}
+# CHANGED: y-axis units of the line charts (the top chart sums each heat map over all cells)
+GRAPH_UNITS = {"air": "tonnes CO₂", "heat": "°C, summed over cells",
+               "water": "mg/L, summed over cells"}
+POWER_UNIT = "W"
+
+# CHANGED: 16-point compass, angle in degrees clockwise from north (direction the wind comes FROM)
+COMPASS_POINTS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+                  "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
 PANEL_WIDTH = 400
 
 
@@ -135,7 +146,9 @@ class SimulationModel:
 
     def __init__(self, state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG,
                  attributeTable, edgeAttributeTable,
-                 supplyHistory, weatherHistory, temperature):
+                 supplyHistory, weatherHistory, temperature,
+                 tempHistory=None, windDirHistory=None,   # CHANGED: per-day temperature and wind
+                 statusHistory=None):                     # CHANGED: per-day node statuses
         self.state = state
         self.size = len(state)
         self.state_array = np.array(state, dtype=float)
@@ -146,6 +159,9 @@ class SimulationModel:
         self.supply_history = supplyHistory
         self.weather_history = weatherHistory
         self.temperature = temperature
+        self.temp_history = tempHistory or []          # CHANGED: temperature for each day
+        self.wind_dir_history = windDirHistory or []   # CHANGED: 24 hourly wind directions per day
+        self.status_history = statusHistory or []      # CHANGED: {node: status} for each day
 
         self.PG = PG
         self.attributeTable = attributeTable
@@ -157,6 +173,37 @@ class SimulationModel:
         self.node_pos = {n: node_xy(n, d, self.rows) for n, d in PG.nodes(data=True)}   # CHANGED
         self.report_node_positions()
         self.check_residential_types()   # CHANGED
+
+    def temperature_at(self, step):
+        """CHANGED: that day's temperature from tempHistory (falls back to the single value)."""
+        if step < len(self.temp_history):
+            return self.temp_history[step]
+        return self.temperature
+
+    def status_at(self, node, step):
+        """CHANGED: a node's status on that day from statusHistory; falls back to the node's
+        current "status" attribute when no history was recorded."""
+        if step < len(self.status_history) and node in self.status_history[step]:
+            return self.status_history[step][node]
+        return self.PG.nodes[node].get("status", "")
+
+    def wind_to_deg(self, step):
+        """CHANGED: average wind direction for the day, as the compass bearing the wind blows TO
+        (degrees clockwise from north). The 24 hourly 'from' directions are averaged as unit
+        vectors. Returns (bearing, name of the average 'from' direction), or (None, None) when
+        there is no data or the directions cancel out."""
+        if step >= len(self.wind_dir_history):
+            return None, None
+        x = y = 0.0
+        for d in self.wind_dir_history[step]:
+            if d in COMPASS_POINTS:
+                a = math.radians(COMPASS_POINTS.index(d) * 22.5)
+                x += math.sin(a)
+                y += math.cos(a)
+        if math.hypot(x, y) < 1e-9:
+            return None, None
+        from_deg = math.degrees(math.atan2(x, y)) % 360
+        return (from_deg + 180) % 360, COMPASS_POINTS[int(round(from_deg / 22.5)) % 16]
 
     def weather_at(self, step):
         if step < len(self.weather_history):
@@ -320,6 +367,8 @@ class GridView(FigureCanvas):
         fig = Figure(layout=None)
         super().__init__(fig)
         self.ax = fig.add_axes([0.01, 0.01, 0.98, 0.98])
+        self.compass_ax = fig.add_axes([0.86, 0.79, 0.13, 0.20])   # CHANGED: wind compass, top-right corner
+        self.wind = (None, None)                                    # CHANGED: (bearing to, name from)
         self.var = None          # None -> base grid, else "air"/"heat"/"water"
         self.step = 0
         self.show_network = True
@@ -331,8 +380,10 @@ class GridView(FigureCanvas):
         self.base_cmap = base
         self.redraw()
 
-    def set_view(self, var, step, show_network, visible_node_types=None, show_edges=True):
+    def set_view(self, var, step, show_network, visible_node_types=None, show_edges=True,
+                 wind=(None, None)):   # CHANGED: wind = (bearing the wind blows to, name of 'from' direction)
         self.var, self.step, self.show_network = var, step, show_network
+        self.wind = wind
         self.visible_node_types = (
             set(self.model.node_styles) if visible_node_types is None
             else set(visible_node_types)
@@ -376,12 +427,36 @@ class GridView(FigureCanvas):
 
         if self.show_network:
             self._draw_network()
+        self._draw_compass()   # CHANGED
         self.draw_idle()
+
+    def _draw_compass(self):
+        """CHANGED: compass in the top-right corner; the arrow points where the day's average
+        wind blows TO (e.g. a wind from the north points south)."""
+        cax = self.compass_ax
+        cax.clear()
+        cax.set_xlim(-1.5, 1.5)
+        cax.set_ylim(-2.1, 1.5)
+        cax.set_aspect("equal")
+        cax.axis("off")
+        cax.add_patch(matplotlib.patches.Circle((0, 0), 1.0, facecolor="white", edgecolor="black",
+                                                linewidth=1.0, alpha=0.9))
+        for label, (x, y) in {"N": (0, 1.3), "E": (1.3, 0), "S": (0, -1.3), "W": (-1.3, 0)}.items():
+            cax.text(x, y, label, ha="center", va="center", fontsize=8, fontweight="bold")
+        bearing, from_name = self.wind
+        if bearing is None:
+            cax.text(0, 0, "no\nwind data", ha="center", va="center", fontsize=6)
+            return
+        a = math.radians(bearing)
+        dx, dy = 0.8 * math.sin(a), 0.8 * math.cos(a)
+        cax.annotate("", xy=(dx, dy), xytext=(-dx, -dy),
+                     arrowprops=dict(arrowstyle="-|>", color="black", linewidth=1.6, mutation_scale=12))
+        cax.text(0, -1.9, f"wind from {from_name}", ha="center", va="center", fontsize=7)
 
     def _draw_network(self):
         """Node ids are (row, column) tuples -> plotted at x=column, y=row."""
         PG, ax = self.model.PG, self.ax
-        outline = [pe.withStroke(linewidth=4, foreground="white")]
+        # CHANGED: removed the white outline drawn around every edge
 
         pos = self.model.node_pos   # CHANGED: positions computed once, see node_xy()
 
@@ -392,7 +467,7 @@ class GridView(FigureCanvas):
                     continue
                 _, lw, ls = EDGE_STYLES.get(edge_type_of(d), ("", 1.5, "-"))
                 ax.plot([pos[u][0], pos[v][0]], [pos[u][1], pos[v][1]], color="black",
-                        linewidth=lw, linestyle=ls, zorder=2, path_effects=outline)
+                        linewidth=lw, linestyle=ls, zorder=2)
 
         by_type = {}
         for node, d in PG.nodes(data=True):
@@ -401,8 +476,17 @@ class GridView(FigureCanvas):
                 by_type.setdefault(node_type, []).append(node)
         for t, nodes in by_type.items():
             marker, color = self.model.node_styles[t]
-            ax.scatter([pos[n][0] for n in nodes], [pos[n][1] for n in nodes], marker=marker,
-                       s=170, c=color, edgecolors="white", linewidths=1.2, zorder=3)
+            # CHANGED: nodes whose status is "offline" on the selected day are drawn hollow
+            # (outline only, in the node type's colour); online nodes keep the white outline.
+            offline = [n for n in nodes
+                       if str(self.model.status_at(n, self.step)).lower() == "offline"]
+            online = [n for n in nodes if n not in offline]
+            if online:
+                ax.scatter([pos[n][0] for n in online], [pos[n][1] for n in online], marker=marker,
+                           s=170, c=color, edgecolors="white", linewidths=1.2, zorder=3)
+            if offline:
+                ax.scatter([pos[n][0] for n in offline], [pos[n][1] for n in offline], marker=marker,
+                           s=170, facecolors="none", edgecolors=color, linewidths=1.8, zorder=3)
         ax.set_xlim(-0.5, self.model.cols - 0.5)   # CHANGED
         ax.set_ylim(self.model.rows - 0.5, -0.5)   # CHANGED
 
@@ -686,7 +770,7 @@ class GraphPanel(QWidget):
             ax.text(0.5, 0.5, "No data yet", transform=ax.transAxes,
                     ha="center", va="center", color="0.5")
         ax.set_title(title, fontsize=10)
-        ax.set_xlabel("Simulation step")
+        ax.set_xlabel("Day")   # CHANGED: was "Simulation step"
         ax.set_ylabel(ylabel)
         ax.set_xlim(0, max(len(self.x) - 1, 1))
         self.canvas.draw_idle()
@@ -705,7 +789,7 @@ class GraphPanel(QWidget):
             names = list(self.series)
             with open(path, "w", newline="") as f:
                 w = csv.writer(f)
-                w.writerow(["step"] + names)
+                w.writerow(["day"] + names)   # CHANGED: was "step"
                 for i, step in enumerate(self.x):
                     w.writerow([step] + [self.series[n][i] for n in names])
         else:
@@ -844,7 +928,8 @@ class MainWindow(QMainWindow):
     # ----- helpers -----
     def _weather_text(self, step):
         cond = self.model.weather_at(step)
-        parts = [f"{self.model.temperature} {TEMPERATURE_UNIT}"]
+        # CHANGED: that day's temperature from tempHistory, rounded to 0 decimals
+        parts = [f"{float(self.model.temperature_at(step)):.0f} {TEMPERATURE_UNIT}"]
         if cond:
             parts.append(f"{WEATHER_ICONS.get(cond, '')} {cond}".strip())
         if WIND_MPH is not None:
@@ -902,7 +987,7 @@ class MainWindow(QMainWindow):
 
     def refresh(self, *_):
         step = self.slider.value()
-        self.step_label.setText(f"Step {step} / {self.slider.maximum()}")
+        self.step_label.setText(f"Day {step} / {self.slider.maximum()}")   # CHANGED: was "Step"
         self.weather_label.setText(self._weather_text(step))
 
         visible_node_types = self.visible_node_types
@@ -911,7 +996,8 @@ class MainWindow(QMainWindow):
             step,
             self.net_check.isChecked(),
             visible_node_types,
-            self.edges_check.isChecked()
+            self.edges_check.isChecked(),
+            self.model.wind_to_deg(step)   # CHANGED: wind compass
         )
 
         if self.active_var:
@@ -928,21 +1014,24 @@ class MainWindow(QMainWindow):
         self.top_graph.set_data(
             f"{var.capitalize()} - aggregate over all squares", steps,
             {f"{var} ({AGGREGATE_FUNC.__name__})": self.model.aggregate_series(var)},
-            var.capitalize(), marker_x=step)
+            f"{var.capitalize()} ({GRAPH_UNITS[var]})", marker_x=step)   # CHANGED: units
         self.bottom_graph.set_data(
-            "Aggregate energy supply", steps,
-            {"energy supply": self.model.supply_series()},
-            "Energy supply", marker_x=step)
+            "Net power", steps,   # CHANGED: title was "Aggregate energy supply"
+            {f"net power ({POWER_UNIT})": self.model.supply_series()},
+            f"Net power ({POWER_UNIT})", marker_x=step)   # CHANGED: units
 
 
 # =============================================================================
 
 def run(state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG, attributeTable, edgeAttributeTable,
-        supplyHistory, weatherHistory, temperature):
+        supplyHistory, weatherHistory, temperature,
+        tempHistory=None, windDirHistory=None,   # CHANGED: per-day temperature and wind directions
+        statusHistory=None):                     # CHANGED: per-day node statuses
     """Entry point called from main.py (runGUI). Blocks until the window closes."""
     app = QApplication.instance() or QApplication(sys.argv)
     window = MainWindow(SimulationModel(state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG, attributeTable,
                                         edgeAttributeTable, supplyHistory,
-                                        weatherHistory, temperature))
+                                        weatherHistory, temperature,
+                                        tempHistory, windDirHistory, statusHistory))   # CHANGED
     window.show()
     return app.exec()

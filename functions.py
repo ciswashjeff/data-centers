@@ -128,7 +128,9 @@ def calculateNodePower(PG, attributeTable, ambientMultiplierTable,
                     * ne.evaluate(ambientMultiplierTable.at[nodeType, 'wind'])
                     * weatherMultiplierTable.at[nodeType, currState]
                 )
-
+            elif nodeType in ['urban', 'suburban']:
+                supply = attributeTable.at[nodeType, 'baseSupply']
+                demand = attributeTable.at[nodeType, 'baseDemand']*int(PG.nodes[node]["size"])
             else:
                 # Other nodes use their base supply and demand.
                 supply = attributeTable.at[nodeType, 'baseSupply']

@@ -114,6 +114,10 @@ supplyHistory = []   # Total power supply at each step.
 weatherHistory = []  # Weather state (currState) at each step.
 tempHistory = []     # Temperature at each step.
 
+# CHANGED: status of every node at the end of each day ({node: "online"/"offline"}),
+# so the GUI can show which nodes were offline on the selected day.
+statusHistory = []
+
 # Stores direct CO2 emissions from backup-generator testing at data centers.
 # Each entry represents the generator tests that occurred on one day.
 generatorTestingHistory = []
@@ -284,6 +288,10 @@ for i in range(steps):
     # Save all backup-generator tests that occurred during this day.
     generatorTestingHistory.append(dailyGeneratorTests)
 
+    # CHANGED: save every node's status for this day, after any blackout has been applied.
+    # A copy is stored because the statuses are reset to "online" at the start of each day.
+    statusHistory.append(dict(nx.get_node_attributes(PG, "status")))
+
     # Record the total power supplied by the grid after any blackout.
     supplyHistory.append(powerInfo['supply'].agg('sum'))
 
@@ -377,7 +385,15 @@ def runGUI():
         # Historical information displayed by the GUI.
         supplyHistory=supplyHistory,
         weatherHistory=weatherHistory,
-        temperature=temp
+        temperature=temp,
+
+        # CHANGED: per-day temperature (readout follows the day slider) and the
+        # 24 hourly wind directions per day (wind compass).
+        tempHistory=tempHistory,
+        windDirHistory=windDirHistory,
+
+        # CHANGED: per-day node statuses (offline nodes are drawn hollow on that day).
+        statusHistory=statusHistory
     )
 
 
