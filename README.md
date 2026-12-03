@@ -24,8 +24,6 @@ Run the Python script `main.py` to launch the simulation.
 ```bash
 python main.py
 ```
-## Usage
-**This is where we will put some images of the GUI when we have it polished.**
 
 ## Authors and acknowledgment
 <a href=https://github.com/JuliaPotter2006>Julia Potter</a> \
