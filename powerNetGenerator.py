@@ -287,56 +287,64 @@ print(f"Residential type check: {len(_resMismatch)} nodes disagree with the grid
 
  
 def addEdges(PG):
-    edges = []
-    for n in PG.nodes:
-        neighborTypes = []
-        if PG.nodes[n]['type'] in ['solar', 'hydroelectric', 'wind', 'thermal', 'nuclear', 'coal', 'gas']:
-            neighborTypes = ['tsub']
-        elif PG.nodes[n]['type'] == 'tsub':
-            neighborTypes = ['tsub', 'dsub']
-        elif PG.nodes[n]['type'] == 'dsub':
-            neighborTypes = ['dsub', 'urban', 'suburban']
-        if neighborTypes:
-            potentialNeighbors = [n for n in PG.nodes if PG.nodes[n]['type'] in neighborTypes]
-            if potentialNeighbors:
-                if n in potentialNeighbors:
-                    potentialNeighbors.remove(n)
-                distances = {
-                    x: (
-                        (x[0] - n[0])**2 +
-                        (x[1] - n[1])**2
-                    )**0.5
-                    for x in potentialNeighbors
-                }
-                closestNeighbor = min(distances, key=distances.get)
-                edges.append((n, closestNeighbor))
-    PG.add_edges_from(edges)
+    """
+    Connect the power grid as a supply hierarchy. Every edge points from the
+    supplier to the node it feeds:
 
-    # CHANGED: connect every residential node to the grid. The loop above only gives each
-    # distribution substation ONE edge (to its single closest neighbour) and residential
-    # nodes never create edges themselves, so with D dsubs at most D of the urban/suburban
-    # nodes were connected. All the others were isolated: they got no power, and the GUI
-    # (which loads the graph from the edge list) never showed them.
-    # Every residential node that is still unconnected now gets an edge from its nearest
-    # distribution substation, in the same direction as the other edges (supplier -> consumer).
-    dsubs = [n for n in PG.nodes if PG.nodes[n]['type'] == 'dsub']
-    if dsubs:
-        for n in list(PG.nodes):
-            if PG.nodes[n]['type'] in ['urban', 'suburban'] and PG.degree(n) == 0:
-                nearestDsub = min(
-                    dsubs,
-                    key=lambda d: (d[0] - n[0])**2 + (d[1] - n[1])**2
-                )
-                PG.add_edge(nearestDsub, n)
-    else:
-        print("WARNING: no distribution substations (dsub); residential nodes stay unconnected.")
+        power plant -> tsub -> dsub -> urban / suburban / datacenter
 
-    # CHANGED: report nodes that still have no edge, per type, so gaps are visible when generating.
-    isolated = {}
-    for n, attributes in PG.nodes(data=True):
-        if PG.degree(n) == 0:
-            isolated[attributes['type']] = isolated.get(attributes['type'], 0) + 1
-    print("Nodes without any edge, by type:", isolated if isolated else "none")
+    Rules:
+      * every tsub is fed by its nearest power plant
+      * every dsub is fed by its nearest tsub
+      * every urban, suburban and datacenter node is fed by its nearest dsub
+      * a power plant that no tsub picked is connected to its nearest tsub,
+        so no plant is left on its own
+    If a whole tier is missing (e.g. no dsubs), the nodes below it are fed by
+    the next tier up, so every urban/suburban node still has a path to a plant.
+    Distances are straight-line distances between (col, row) node ids.
+    """
+    plantTypes = ['solar', 'hydroelectric', 'wind', 'thermal', 'nuclear', 'coal', 'gas']
+
+    def nodesOfType(types):
+        return [n for n in PG.nodes if PG.nodes[n].get('type') in types]
+
+    def nearest(n, candidates):
+        return min(candidates, key=lambda d: (d[0] - n[0])**2 + (d[1] - n[1])**2)
+
+    plants = nodesOfType(plantTypes)
+    tsubs = nodesOfType(['tsub'])
+    dsubs = nodesOfType(['dsub'])
+    customers = nodesOfType(['urban', 'suburban', 'datacenter'])
+
+    if not plants:
+        raise ValueError("addEdges: the grid has no power plants, so no node can be supplied.")
+
+    # Supplier tier for each consumer tier, falling back to the next tier up if one is missing.
+    tsubSuppliers = plants
+    dsubSuppliers = tsubs or plants
+    customerSuppliers = dsubs or tsubs or plants
+
+    # 1. tsub <- nearest power plant
+    for n in tsubs:
+        PG.add_edge(nearest(n, tsubSuppliers), n)
+
+    # 2. dsub <- nearest tsub
+    for n in dsubs:
+        PG.add_edge(nearest(n, dsubSuppliers), n)
+
+    # 3. urban / suburban / datacenter <- nearest dsub
+    for n in customers:
+        PG.add_edge(nearest(n, customerSuppliers), n)
+
+    # 4. Dead ends: a dsub, tsub or plant that feeds nothing is not on any path to an end user,
+    #    so connect it to the nearest node of the tier below it. Done bottom-up (dsubs first),
+    #    so the node it connects to already lies on an end-user-to-plant path.
+    for tier, below in ((dsubs, customers),
+                        (tsubs, dsubs or customers),
+                        (plants, tsubs or dsubs or customers)):
+        for n in tier:
+            if PG.out_degree(n) == 0 and below:
+                PG.add_edge(n, nearest(n, below))
 
 addEdges(PG)
 #print(powerPlantLoc)
