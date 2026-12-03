@@ -26,7 +26,7 @@ def loadPowerGrid(edgelist, nodelist):
     powerEdges = pd.read_csv(edgelist)
     powerNodes = pd.read_csv(nodelist).set_index("id")
     PG = nx.from_pandas_edgelist(powerEdges, source="source", target="target", edge_attr=None)
-    
+
     print(powerNodes)
 
     # CHANGED: node attributes are now assigned BY NODE ID. Before, they were assigned by position:
@@ -351,6 +351,49 @@ def calculateCO2(PG, node, powerW, hours):
         return None
     return max(0.0, powerW) / 1e6 * hours * rate
 
+
+def calculateGeneratorTestCO2(PG, node_id, day,
+                              test_probability=1/30,
+                              generator_hp=1000,
+                              load_fraction=0.50,
+                              test_hours=1):
+    """
+    Randomly simulate scheduled diesel backup-generator testing
+    at a data center.
+
+    Returns direct CO2 emissions in metric tonnes.
+    """
+
+    data = PG.nodes[node_id]
+
+    if data.get("type") != "datacenter":
+        return None
+
+    # Randomly determine whether testing occurs today
+    if random.random() >= test_probability:
+        return None
+
+    # EPA AP-42 Section 3.4, Table 3.4-1
+    co2_factor = 1.16  # lb CO2 per horsepower-hour
+
+    co2_lb = (
+        generator_hp
+        * load_fraction
+        * test_hours
+        * co2_factor
+    )
+
+    co2_tonnes = co2_lb / 2204.6226
+
+    # Randomly select the hour when testing occurs
+    test_hour = random.randrange(24)
+
+    return {
+        "node": node_id,
+        "day": day,
+        "hour": test_hour,
+        "co2_emissions_tonnes": co2_tonnes
+    }
 # Inputs: graph, node, supply/demand (W), time (h).
 # Output: sensible waste heat (MWh thermal).
 # Plant: Q = P(MW)*hours*(1/efficiency - 1)*fraction.
@@ -394,46 +437,80 @@ def rasterize_puffs(puffs, shape):
 # daily wind speeds (km/h), 24 hourly wind directions per day, cell width (mi).
 # Output: history[day][row][col], daily mean CO2 tonnes per cell.
 # Unknown emission factors are omitted; this is not a complete emissions inventory.
+
 def runAirPollutionSim(PG, powerHistory, grid, windSpeedHistory,
-                       windDirHistory, side_miles=None):
+                       windDirHistory, side_miles=None,
+                       generatorTestingHistory=None):
+
     shape = np.shape(grid)
     cell_km = (CELL_SIZE_MILES if side_miles is None else side_miles) * 1.609344
     diffusion = 2 * AIR_PARAMETERS["diffusivity"] / cell_km**2
     sigma = AIR_PARAMETERS["plumeSigma"] / cell_km
     survival = AIR_PARAMETERS["dailyRetention"]**(1/24)
+
     # Each puff stores row, col, row variance, covariance, col variance, mass.
     puffs = np.empty((0, 6))
     history = []
 
+    # Process each simulation day
     for day, powerInfo in enumerate(powerHistory):
+
         source = np.zeros(shape)
+
+        # Calculate existing power-plant emissions
         for node, info in powerInfo.iterrows():
             emissions = calculateCO2(PG, node, info["supply"], 1)
+
             if emissions is not None and emissions > 0:
                 source[pollution_cell(node)] += emissions
-        rr, cc = np.nonzero(source > 0)
-        mass = source[rr, cc]
+
         daily = np.zeros(shape)
 
-        for direction in windDirHistory[day]:
-            dr, dc = wind_displacement_cells(direction, windSpeedHistory[day], cell_km)
-            # Move old puffs and expand their Gaussian variance: sigma^2 += 2*K*dt.
+        # Process each hourly wind direction
+        for hour, direction in enumerate(windDirHistory[day]):
+
+            dr, dc = wind_displacement_cells(
+                direction, windSpeedHistory[day], cell_km
+            )
+
             puffs[:, :2] += (dr, dc)
             puffs[:, [2, 4]] += diffusion
             puffs[:, 5] *= survival
 
-            # Continuous hourly release approximated by a Gaussian at mid-hour.
-            # The extra covariance accounts for spreading along the wind path.
-            variance = sigma**2 + diffusion/2
+            # Start with existing power-plant emissions
+            hourly_source = source.copy()
+
+            # Add backup-generator emissions during the testing hour
+            if generatorTestingHistory is not None:
+                for test in generatorTestingHistory[day]:
+                    if test["hour"] == hour:
+                        node = test["node"]
+
+                        hourly_source[pollution_cell(node)] += (
+                            test["co2_emissions_tonnes"]
+                        )
+
+            # Get the sources for this particular hour
+            rr, cc = np.nonzero(hourly_source > 0)
+            mass = hourly_source[rr, cc]
+
+            variance = sigma**2 + diffusion / 2
+
             releases = np.column_stack((
-                rr + dr/2, cc + dc/2,
-                np.full(len(rr), variance + dr**2/12),
-                np.full(len(rr), dr*dc/12),
-                np.full(len(rr), variance + dc**2/12), mass
+                rr + dr / 2,
+                cc + dc / 2,
+                np.full(len(rr), variance + dr**2 / 12),
+                np.full(len(rr), dr * dc / 12),
+                np.full(len(rr), variance + dc**2 / 12),
+                mass
             ))
+
             puffs = np.concatenate((puffs, releases), axis=0)
+
             daily += rasterize_puffs(puffs, shape) / 24
+
         history.append(daily.tolist())
+
     return history
 
 # Bilinear advection, zero anomaly outside the rectangular grid.
@@ -514,3 +591,64 @@ def runHeatPollutionSim(PG, powerHistory, grid, windSpeedHistory,
             daily += mean/24
         history.append(daily.tolist())
     return history
+
+def aitraining_default(PG, node_id, day, training_runs=(1, 5), training_hours=1):
+    """Ignores size; every data center is medium (8,192 GPUs)."""
+
+    gpu_count = 8192
+    gpu_power = 0.700
+    utilization = 0.80
+    pue = 1.54
+
+    data = PG.nodes[node_id]
+
+    if data.get("type", data.get("Type")) != "datacenter":
+        return None
+
+    runs = random.randint(*training_runs)
+    operating_hours = runs * training_hours
+
+    energy_mwh = (
+        gpu_count * gpu_power * utilization
+        * operating_hours * pue / 1000
+    )
+
+    return {
+        "node": node_id,
+        "day": day,
+        "gpu_count": gpu_count,
+        "training_runs": runs,
+        "energy_mwh": energy_mwh
+    }
+
+def dispatchAIDemand(PG, powerInfo, aiDemand):
+    """
+    Supply additional AI training demand using available
+    thermal, coal, and gas generators.
+    """
+
+    remaining = aiDemand
+
+    generators = [
+        node for node in PG.nodes
+        if PG.nodes[node].get("type") in ["thermal", "coal", "gas"]
+        and PG.nodes[node].get("status") == "online"
+    ]
+
+    for node in generators:
+        if remaining <= 0:
+            break
+
+        available = max(
+            0,
+            powerInfo.loc[node, "supply"] - powerInfo.loc[node, "demand"]
+        )
+
+        additional = min(available, remaining)
+
+        powerInfo.loc[node, "supply"] -= 0
+        powerInfo.loc[node, "supply"] += additional
+
+        remaining -= additional
+
+    return powerInfo, remaining

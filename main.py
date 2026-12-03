@@ -84,6 +84,7 @@ importance = ['suburban', 'urban', 'datacenter']
 supplyHistory = []   # total power supply at each step
 weatherHistory = []  # weather state (currState) at each step
 tempHistory = []  # temp at each step
+generatorTestingHistory = []
 
 # UPDATED: Pollution simulation inputs
 powerHistory = []
@@ -95,7 +96,7 @@ currWindDir = "E"
 airHeatMaps = []
 heatHeatMaps = []
 waterHeatMaps = []
-
+aiTrainingHistory = []
 func.initializeWeatherClimate('15301', '2024-01-01', '2025-01-01')
 
 print(func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState))
@@ -106,11 +107,43 @@ for i in range(steps):
     currAvgSpeed = func.nextAvgWindSpeed(currAvgSpeed)
     powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
 
-    nx.set_node_attributes(PG, "status", "online")
+    # Calculate AI training demand.
+    dailyAITraining = []
+    totalAIDemand = 0
+
+    for node in PG.nodes:
+        trainingInfo = func.aitraining_default(PG, node, i)
+
+        if trainingInfo is not None:
+            dailyAITraining.append(trainingInfo)
+
+            # Convert daily MWh to average watts over 24 hours.
+            totalAIDemand += trainingInfo["energy_mwh"] * 1e6 / 24
+
+    # Add AI demand to the power grid.
+    powerInfo, unmetAIDemand = func.dispatchAIDemand(
+        PG, powerInfo, totalAIDemand
+    )
+
+    aiTrainingHistory.append(dailyAITraining)
+
+    nx.set_node_attributes(PG, "online", "status")
     if powerInfo['supply'].agg('sum') < powerInfo['demand'].agg('sum'):
         func.blackout(PG, importance)
         powerInfo = func.calculateNodePower(PG, attributeTable, ambientMultiplierTable, weatherMultiplierTable, temp, currAvgSpeed, currState)
 
+    # Record direct backup-generator emissions for this day
+    dailyGeneratorTests = []
+
+    for node, data in PG.nodes(data=True):
+        if data.get("type") == "datacenter":
+
+            test = func.calculateGeneratorTestCO2(PG, node, i)
+
+            if test is not None:
+                dailyGeneratorTests.append(test)
+
+    generatorTestingHistory.append(dailyGeneratorTests)
     supplyHistory.append(powerInfo['supply'].agg('sum'))
     weatherHistory.append(currState)
     tempHistory.append(temp)

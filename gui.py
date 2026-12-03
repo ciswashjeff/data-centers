@@ -60,8 +60,8 @@ AGGREGATE_FUNC = np.nansum
 
 # --- base grid colors: colorblind-safe triad (Okabe-Ito) ---
 CELL_LABELS = {0: "Nature", 1: "Suburban", 2: "Urban"}
-CELL_COLORS = {0: "#009E73", 1: "#E69F00", 2: "#0072B2"}
-NO_DATA_COLOR = "#BDBDBD"    # value -1 (and missing heatmap data)
+CELL_COLORS = {0: "#A8C9A0", 1: "#E8C878", 2: "#8DB8D8"}
+NO_DATA_COLOR = "#E6E6E6"    # value -1 (and missing heatmap data)
 
 # --- one colorblind-safe sequential colormap per tab ---
 HEATMAP_CMAPS = {"air": "cividis", "heat": "inferno", "water": "YlGnBu"}
@@ -89,10 +89,10 @@ NODE_MARKER_COLUMN = None        # e.g. "marker" if attributeTable has such a co
 # CHANGED: one UNIQUE marker per node type (previously 4 shapes were cycled over 12 types, so e.g.
 # datacenter and suburban were both squares). Supported markers: o s ^ v < > D d p h 8 * P X
 NODE_MARKERS = {
-    "coal": "o", "gas": "p", "nuclear": "h", "solar": "D", "wind": "P",
-    "hydroelectric": "X", "thermal": "8",
-    "tsub": "^", "dsub": "v", "datacenter": "s",
-    "urban": "*", "suburban": "d",   # CHANGED: suburban was "<" (a triangle); "d" = thin diamond, used by no other type
+    "coal": "o", "gas": "o", "nuclear": "o", "solar": "o", "wind": "o",
+    "hydroelectric": "o", "thermal": "o",
+    "tsub": "^", "dsub": "^", "datacenter": "X",
+    "urban": "d", "suburban": "d",   # CHANGED: suburban was "<" (a triangle); "d" = thin diamond, used by no other type
 }
 # CHANGED: shapes handed out, in order, to any type not listed above (never a shape already in use)
 AUTO_MARKERS = ["o", "s", "^", "v", "<", ">", "D", "d", "p", "h", "8", "*", "P", "X"]
@@ -102,8 +102,10 @@ POWER_PLANT_COLORS = {           # CHANGED: Okabe-Ito colours for the types powe
     "wind": "#56B4E9", "hydroelectric": "#0072B2", "thermal": "#E69F00",
 }
 # CHANGED: tsub and dsub are both triangles, so they get clearly different colours (dark vs light purple/pink)
-SUBSTATION_COLORS = {"tsub": "#6A3D9A", "dsub": "#FF8CC8"}
-DEFAULT_NODE_COLOR = "#222222"
+SUBSTATION_COLORS = {"tsub": "#FF6F61", "dsub": "#008080"}
+# Suburban and Urban colors
+AREA_COLORS = {"suburban": "#6A3D9A", "urban": "#D63384"}
+DEFAULT_NODE_COLOR = "#EAC435"
 EDGE_STYLES = {                  # edge type -> (label, linewidth, linestyle)  (CONFIRM meanings)
     "ehv": ("ehv", 3.0, "-"),
     "hv": ("hv", 2.0, "-"),
@@ -250,7 +252,7 @@ class SimulationModel:
             line = f"  {str(t):14s} {inside:4d} / {len(items):<4d}"
             if ARRAY_INDEX_TYPES is not None and t not in ARRAY_INDEX_TYPES:
                 alt = 0
-                for n, _ in items:
+                for n, d in items:
                     a, b = ast.literal_eval(n) if isinstance(n, str) else n
                     x, y = (a, b) if ID_ORDER == "col_row" else (b, a)
                     alt += cell_value(x, y if GENERATOR_ROWS_FROM_SOUTH else self.rows - 1 - y) >= 0
@@ -303,12 +305,13 @@ class SimulationModel:
                 marker = self.attributeTable.loc[t, NODE_MARKER_COLUMN]
             if marker is None:
                 marker = next(auto)
-            styles[t] = (marker, POWER_PLANT_COLORS.get(t, SUBSTATION_COLORS.get(t, DEFAULT_NODE_COLOR)))
+            styles[t] = (marker, POWER_PLANT_COLORS.get(t, SUBSTATION_COLORS.get(t, AREA_COLORS.get(t, DEFAULT_NODE_COLOR))))
+            #styles[t] = (marker, POWER_PLANT_COLORS.get(t, SUBSTATION_COLORS.get(t, DEFAULT_NODE_COLOR)))
         return styles
 
 
 # =============================================================================
-# GRID VIEW  
+# GRID VIEW
 # =============================================================================
 
 class GridView(FigureCanvas):
@@ -320,14 +323,21 @@ class GridView(FigureCanvas):
         self.var = None          # None -> base grid, else "air"/"heat"/"water"
         self.step = 0
         self.show_network = True
+        self.visible_node_types = set(model.node_styles)
+        self.show_edges = True
 
         base = ListedColormap([CELL_COLORS[0], CELL_COLORS[1], CELL_COLORS[2]])
         base.set_bad(NO_DATA_COLOR)
         self.base_cmap = base
         self.redraw()
 
-    def set_view(self, var, step, show_network):
+    def set_view(self, var, step, show_network, visible_node_types=None, show_edges=True):
         self.var, self.step, self.show_network = var, step, show_network
+        self.visible_node_types = (
+            set(self.model.node_styles) if visible_node_types is None
+            else set(visible_node_types)
+        )
+        self.show_edges = show_edges
         self.redraw()
 
     def heat_cmap(self, var):
@@ -375,14 +385,20 @@ class GridView(FigureCanvas):
 
         pos = self.model.node_pos   # CHANGED: positions computed once, see node_xy()
 
-        for u, v, d in PG.edges(data=True):
-            _, lw, ls = EDGE_STYLES.get(edge_type_of(d), ("", 1.5, "-"))
-            ax.plot([pos[u][0], pos[v][0]], [pos[u][1], pos[v][1]], color="black",
-                    linewidth=lw, linestyle=ls, zorder=2, path_effects=outline)
+        if self.show_edges:
+            for u, v, d in PG.edges(data=True):
+                if (node_type_of(PG.nodes[u]) not in self.visible_node_types
+                        or node_type_of(PG.nodes[v]) not in self.visible_node_types):
+                    continue
+                _, lw, ls = EDGE_STYLES.get(edge_type_of(d), ("", 1.5, "-"))
+                ax.plot([pos[u][0], pos[v][0]], [pos[u][1], pos[v][1]], color="black",
+                        linewidth=lw, linestyle=ls, zorder=2, path_effects=outline)
 
         by_type = {}
         for node, d in PG.nodes(data=True):
-            by_type.setdefault(node_type_of(d), []).append(node)
+            node_type = node_type_of(d)
+            if node_type in self.visible_node_types:
+                by_type.setdefault(node_type, []).append(node)
         for t, nodes in by_type.items():
             marker, color = self.model.node_styles[t]
             ax.scatter([pos[n][0] for n in nodes], [pos[n][1] for n in nodes], marker=marker,
@@ -476,12 +492,32 @@ class SymbolKeyWidget(QWidget):
 
     def __init__(self, model):
         super().__init__()
-        self.setMinimumHeight(68)
-        self.nodes = [(str(t), mk, col) for t, (mk, col) in model.node_styles.items()]
-        self.edges = [(lbl, lw, ls) for (lbl, lw, ls) in EDGE_STYLES.values()]
-        # CHANGED: the key was cut off at the bottom with this many types; reserve a row per
-        # 3 types (the narrowest layout) plus the edge-style row.
-        self.setMinimumHeight(18 * math.ceil(len(self.nodes) / 3) + 48)
+
+        # Group node types by their marker symbol.
+        grouped = {}
+        for node_type, (marker, color) in model.node_styles.items():
+            grouped.setdefault(marker, []).append(
+                (str(node_type), marker, color)
+            )
+
+        # Store each marker group separately.
+        self.node_groups = [
+            sorted(group, key=lambda x: x[0])
+            for marker, group in sorted(grouped.items())
+        ]
+        self._node_styles = dict(model.node_styles)
+
+        self.edges = [
+            (lbl, lw, ls)
+            for (lbl, lw, ls) in EDGE_STYLES.values()
+        ]
+        self.visible_node_types = set(model.node_styles)
+        self.on_toggle = None
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click a node type to show or hide it")
+
+        # Reserve enough height for each marker group.
+        self.setMinimumHeight(22 * len(self.node_groups) + 48)
 
     @staticmethod
     def _marker_polygon(marker, c, r):
@@ -531,34 +567,79 @@ class SymbolKeyWidget(QWidget):
             return QPolygonF(pts)
         return None  # circle / fallback
 
+
+    def set_visible_node_types(self, visible):
+        self.visible_node_types = set(visible)
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            y = 4
+            for group in self.node_groups:
+                x = 6
+                for text, marker, color in group:
+                    if QRect(x, y, 110, 16).contains(
+                            int(event.position().x()), int(event.position().y())):
+                        node_type = next(
+                            t for t, (m, c) in self._node_styles.items()
+                            if str(t) == text and m == marker and c == color
+                        )
+                        if node_type in self.visible_node_types:
+                            self.visible_node_types.remove(node_type)
+                        else:
+                            self.visible_node_types.add(node_type)
+                        self.update()
+                        if self.on_toggle is not None:
+                            self.on_toggle(node_type)
+                        return
+                    x += 110
+                y += 22
+        super().mousePressEvent(event)
+
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
         text_pen = QPen(self.palette().text().color())
-        x, y = 6, 4
-        for text, marker, color in self.nodes:
-            p.setPen(QPen(QColor("white"), 1))
-            p.setBrush(_qcolor(color))
-            c = QPointF(x + 7, y + 8)
-            poly = self._marker_polygon(marker, c, 6)
-            if poly is None:
-                p.drawEllipse(c, 6, 6)
-            else:
-                p.drawPolygon(poly)
-            p.setPen(text_pen)
-            p.drawText(QRect(x + 18, y, 80, 16), Qt.AlignmentFlag.AlignVCenter, text)
-            x += 100
-            if x > self.width() - 100:
-                x, y = 6, y + 18
-        x, y = 6, y + 22
-        for text, lw, ls in self.edges:
-            pen = QPen(self.palette().text().color(), lw)
-            pen.setStyle(Qt.PenStyle.DashLine if ls == "--" else Qt.PenStyle.SolidLine)
-            p.setPen(pen)
-            p.drawLine(x, y + 8, x + 24, y + 8)
-            p.setPen(text_pen)
-            p.drawText(QRect(x + 30, y, 90, 16), Qt.AlignmentFlag.AlignVCenter, text)
-            x += 130
+        y = 4
+
+        # Draw each marker group on its own row.
+        for group in self.node_groups:
+            x = 6
+
+            for text, marker, color in group:
+                node_type = next(
+                    t for t, (m, c) in self._node_styles.items()
+                    if str(t) == text and m == marker and c == color
+                )
+                enabled = node_type in self.visible_node_types
+                p.setOpacity(1.0 if enabled else 0.25)
+                p.setPen(QPen(QColor("white"), 1))
+                p.setBrush(_qcolor(color))
+
+                c = QPointF(x + 7, y + 8)
+                poly = self._marker_polygon(marker, c, 6)
+
+                if poly is None:
+                    p.drawEllipse(c, 6, 6)
+                else:
+                    p.drawPolygon(poly)
+
+                p.setPen(text_pen)
+                p.drawText(
+                    QRect(x + 18, y, 90, 16),
+                    Qt.AlignmentFlag.AlignVCenter,
+                    text
+                )
+                p.setOpacity(1.0)
+
+                x += 110
+
+            y += 22
+
+        # Draw edge legend below the node groups.
+        y += 4
+        x = 6
 
 
 # =============================================================================
@@ -647,6 +728,7 @@ class MainWindow(QMainWindow):
         self.weather_label = QLabel()
         self.weather_label.setStyleSheet("font-size: 16px; font-weight: bold;")
 
+        '''
         self.grid = GridView(model)
         self.legend = LegendWidget()
         self.symbol_key = SymbolKeyWidget(model)
@@ -654,6 +736,24 @@ class MainWindow(QMainWindow):
         legend_row = QHBoxLayout()
         legend_row.addWidget(self.legend, 3)
         legend_row.addWidget(self.symbol_key, 2)
+        '''
+        self.grid = GridView(model)
+        self.legend = LegendWidget()
+        self.symbol_key = SymbolKeyWidget(model)
+        self.visible_node_types = set(model.node_styles)
+        self.symbol_key.on_toggle = self.toggle_node_type
+
+        # Put both legends inside a container so they can be hidden together.
+        legend_row = QHBoxLayout()
+        legend_row.addWidget(self.legend, 3)
+        legend_row.addWidget(self.symbol_key, 2)
+
+        self.legend_container = QWidget()
+        self.legend_container.setLayout(legend_row)
+
+        self.legend_check = QCheckBox("Show Legend")
+        self.legend_check.setChecked(True)
+        self.legend_check.toggled.connect(self.legend_container.setVisible)
 
         self.play_btn = QPushButton("▶ Play")
         self.play_btn.setFixedWidth(80)
@@ -672,10 +772,9 @@ class MainWindow(QMainWindow):
         left = QVBoxLayout()
         left.addWidget(self.weather_label)
         left.addWidget(self.grid, 1)
-        left.addLayout(legend_row)
+        left.addWidget(self.legend_check)
+        left.addWidget(self.legend_container)
         left.addLayout(slider_row)
-        left_widget = QWidget()
-        left_widget.setLayout(left)
 
         # ---------- right (collapsible) panel ----------
         self.tab_buttons = {}
@@ -691,6 +790,10 @@ class MainWindow(QMainWindow):
         self.net_check.setChecked(True)
         self.net_check.toggled.connect(self.refresh)
 
+        self.edges_check = QCheckBox("Show Edges")
+        self.edges_check.setChecked(True)
+        self.edges_check.toggled.connect(self.refresh)
+
         self.top_graph = GraphPanel("Aggregate", GRAPH_COLORS["top"])
         self.bottom_graph = GraphPanel("Energy supply", GRAPH_COLORS["bottom"])
 
@@ -699,6 +802,7 @@ class MainWindow(QMainWindow):
         inner_layout = QVBoxLayout(inner)
         inner_layout.addLayout(tab_row)
         inner_layout.addWidget(self.net_check)
+        inner_layout.addWidget(self.edges_check)
         inner_layout.addWidget(self.top_graph)
         inner_layout.addWidget(self.bottom_graph)
         inner_layout.addStretch(1)   # blank space reserved for future widgets
@@ -721,6 +825,9 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         root = QHBoxLayout(central)
+
+        left_widget = QWidget()
+        left_widget.setLayout(left)
         root.addWidget(left_widget, 1)
         root.addWidget(self.collapse_btn)
         root.addWidget(self.panel)
@@ -751,6 +858,14 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # ----- slots -----
+    def toggle_node_type(self, node_type):
+        if node_type in self.visible_node_types:
+            self.visible_node_types.remove(node_type)
+        else:
+            self.visible_node_types.add(node_type)
+        self.symbol_key.set_visible_node_types(self.visible_node_types)
+        self.refresh()
+
     def on_tab_clicked(self, var):
         # Clicking the active tab again returns to the base grid (see notes).
         self.active_var = None if self.active_var == var else var
@@ -790,7 +905,14 @@ class MainWindow(QMainWindow):
         self.step_label.setText(f"Step {step} / {self.slider.maximum()}")
         self.weather_label.setText(self._weather_text(step))
 
-        self.grid.set_view(self.active_var, step, self.net_check.isChecked())
+        visible_node_types = self.visible_node_types
+        self.grid.set_view(
+            self.active_var,
+            step,
+            self.net_check.isChecked(),
+            visible_node_types,
+            self.edges_check.isChecked()
+        )
 
         if self.active_var:
             lo, hi = self.model.value_range(self.active_var)
