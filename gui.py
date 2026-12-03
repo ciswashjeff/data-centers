@@ -374,6 +374,7 @@ class GridView(FigureCanvas):
         self.show_network = True
         self.visible_node_types = set(model.node_styles)
         self.show_edges = True
+        self.white_edges = False   # ADDED: "White Edges" toggle
 
         base = ListedColormap([CELL_COLORS[0], CELL_COLORS[1], CELL_COLORS[2]])
         base.set_bad(NO_DATA_COLOR)
@@ -381,9 +382,11 @@ class GridView(FigureCanvas):
         self.redraw()
 
     def set_view(self, var, step, show_network, visible_node_types=None, show_edges=True,
-                 wind=(None, None)):   # CHANGED: wind = (bearing the wind blows to, name of 'from' direction)
+                 wind=(None, None),   # CHANGED: wind = (bearing the wind blows to, name of 'from' direction)
+                 white_edges=False):  # ADDED: draw edges in white instead of black
         self.var, self.step, self.show_network = var, step, show_network
         self.wind = wind
+        self.white_edges = white_edges   # ADDED
         self.visible_node_types = (
             set(self.model.node_styles) if visible_node_types is None
             else set(visible_node_types)
@@ -466,7 +469,8 @@ class GridView(FigureCanvas):
                         or node_type_of(PG.nodes[v]) not in self.visible_node_types):
                     continue
                 _, lw, ls = EDGE_STYLES.get(edge_type_of(d), ("", 1.5, "-"))
-                ax.plot([pos[u][0], pos[v][0]], [pos[u][1], pos[v][1]], color="black",
+                ax.plot([pos[u][0], pos[v][0]], [pos[u][1], pos[v][1]],
+                        color="white" if self.white_edges else "black",   # ADDED: edge colour toggle
                         linewidth=lw, linestyle=ls, zorder=2)
 
         by_type = {}
@@ -878,6 +882,11 @@ class MainWindow(QMainWindow):
         self.edges_check.setChecked(True)
         self.edges_check.toggled.connect(self.refresh)
 
+        # ADDED: switch the edge colour between black (default) and white
+        self.white_edges_check = QCheckBox("White Edges")
+        self.white_edges_check.setChecked(False)
+        self.white_edges_check.toggled.connect(self.refresh)
+
         self.top_graph = GraphPanel("Aggregate", GRAPH_COLORS["top"])
         self.bottom_graph = GraphPanel("Energy supply", GRAPH_COLORS["bottom"])
 
@@ -887,6 +896,7 @@ class MainWindow(QMainWindow):
         inner_layout.addLayout(tab_row)
         inner_layout.addWidget(self.net_check)
         inner_layout.addWidget(self.edges_check)
+        inner_layout.addWidget(self.white_edges_check)   # ADDED: directly under "Show Edges"
         inner_layout.addWidget(self.top_graph)
         inner_layout.addWidget(self.bottom_graph)
         inner_layout.addStretch(1)   # blank space reserved for future widgets
@@ -997,7 +1007,8 @@ class MainWindow(QMainWindow):
             self.net_check.isChecked(),
             visible_node_types,
             self.edges_check.isChecked(),
-            self.model.wind_to_deg(step)   # CHANGED: wind compass
+            self.model.wind_to_deg(step),   # CHANGED: wind compass
+            self.white_edges_check.isChecked()   # ADDED: edge colour toggle
         )
 
         if self.active_var:
@@ -1019,6 +1030,155 @@ class MainWindow(QMainWindow):
             "Net power", steps,   # CHANGED: title was "Aggregate energy supply"
             {f"net power ({POWER_UNIT})": self.model.supply_series()},
             f"Net power ({POWER_UNIT})", marker_x=step)   # CHANGED: units
+
+
+# =============================================================================
+# DATA CENTER PLACEMENT  (ADDED: opened from main.py before the simulation runs)
+# =============================================================================
+
+PLACEMENT_COLOR = "#E41A1C"   # ADDED: colour of the "new data center" indicator
+
+
+class DataCenterPlacementWindow(QWidget):
+    """ADDED: shows the EnviroGrid with the current power network. Clicking an empty county
+    cell places a new data center indicator there; clicking an indicator removes it.
+    "Finalize" closes the window and keeps the placements, "Clear" removes them all.
+    Closing the window with X discards the placements."""
+
+    def __init__(self, state, PG):
+        super().__init__()
+        self.setWindowTitle("Place new data centers")
+        # Reuse the main window's grid drawing (grid + network); no heat maps are needed here.
+        self.model = SimulationModel(state, [], [], [], PG, pd.DataFrame(), pd.DataFrame(),
+                                     [], [], None)
+        self.placements = []      # (col, row) cells chosen by the user
+        self.finalized = False
+        self._markers = None
+
+        self.info = QLabel("Click an empty cell inside the county to place a data center. "
+                           "Click a red marker to remove it.")
+        self.info.setWordWrap(True)
+        self.count_label = QLabel()
+
+        self.grid = GridView(self.model)
+        self.grid.compass_ax.set_visible(False)   # no wind data before the simulation
+        self.grid.mpl_connect("button_press_event", self._on_click)
+
+        finalize_btn = QPushButton("Finalize placements")
+        finalize_btn.clicked.connect(self._finalize)
+        clear_btn = QPushButton("Clear placements")
+        clear_btn.clicked.connect(self._clear)
+
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.count_label, 1)
+        buttons.addWidget(clear_btn)
+        buttons.addWidget(finalize_btn)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.info)
+        layout.addWidget(self.grid, 1)
+        layout.addLayout(buttons)
+        self.resize(1000, 900)
+        self._draw_markers()
+
+    # ----- helpers -----
+    def _occupied_cells(self):
+        """Cells that already hold a power-grid node."""
+        return {(int(round(x)), int(round(y))) for x, y in self.model.node_pos.values()}
+
+    def _draw_markers(self):
+        if self._markers is not None:
+            self._markers.remove()
+            self._markers = None
+        if self.placements:
+            marker = self.model.node_styles.get("datacenter", ("s", None))[0]
+            self._markers = self.grid.ax.scatter(
+                [c for c, r in self.placements], [r for c, r in self.placements],
+                marker=marker, s=120, c=PLACEMENT_COLOR, edgecolors="white",
+                linewidths=1.2, zorder=5)
+        n = len(self.placements)
+        self.count_label.setText(f"{n} new data center{'s' if n != 1 else ''} placed")
+        self.grid.draw_idle()
+
+    # ----- events -----
+    def _on_click(self, event):
+        if event.inaxes is not self.grid.ax or event.xdata is None or event.button != 1:
+            return
+        col, row = int(round(event.xdata)), int(round(event.ydata))
+
+        # Clicking on (or right next to) an indicator removes it.
+        for p in self.placements:
+            if math.hypot(p[0] - event.xdata, p[1] - event.ydata) <= 0.8:
+                self.placements.remove(p)
+                self.info.setText(f"Removed the data center at (col {p[0]}, row {p[1]}).")
+                self._draw_markers()
+                return
+
+        if not (0 <= row < self.model.rows and 0 <= col < self.model.cols) \
+                or self.model.state_array[row, col] < 0:
+            self.info.setText("That cell is outside the county - choose a coloured cell.")
+            return
+        if (col, row) in self._occupied_cells():
+            self.info.setText(f"(col {col}, row {row}) already holds a power-grid node - choose an empty cell.")
+            return
+        self.placements.append((col, row))
+        self.info.setText(f"Placed a data center at (col {col}, row {row}). Click it again to remove it.")
+        self._draw_markers()
+
+    def _clear(self):
+        self.placements.clear()
+        self.info.setText("All placements cleared.")
+        self._draw_markers()
+
+    def _finalize(self):
+        self.finalized = True
+        self.close()
+
+
+def addDataCentersToNetwork(PG, cells):
+    """ADDED: add a data center node at each (col, row) cell and connect it to the nearest
+    distribution substation (dsub). Attributes are copied from an existing data center when
+    there is one (so the AI-training / generator functions find what they need), otherwise
+    type="datacenter" and status="online" only. Node ids use the same form as the existing
+    ids: the string "(col, row)" or the tuple (col, row). Returns the new node ids."""
+    def cell_of(n):
+        n = ast.literal_eval(n) if isinstance(n, str) else n
+        return int(n[0]), int(n[1])
+
+    string_ids = any(isinstance(n, str) for n in PG.nodes)
+    template = next((dict(d) for n, d in PG.nodes(data=True) if node_type_of(d) == "datacenter"), {})
+    template.update({"type": "datacenter", "status": "online"})
+
+    # Feed from the nearest dsub; fall back to the next tier up if the network has none.
+    plant_types = {"solar", "hydroelectric", "wind", "thermal", "nuclear", "coal", "gas"}
+    suppliers = ([n for n, d in PG.nodes(data=True) if node_type_of(d) == "dsub"]
+                 or [n for n, d in PG.nodes(data=True) if node_type_of(d) == "tsub"]
+                 or [n for n, d in PG.nodes(data=True) if node_type_of(d) in plant_types])
+
+    added = []
+    for col, row in cells:
+        node = f"({col}, {row})" if string_ids else (col, row)
+        PG.add_node(node, **template)
+        if suppliers:
+            nearest = min(suppliers, key=lambda s: (cell_of(s)[0] - col) ** 2 + (cell_of(s)[1] - row) ** 2)
+            PG.add_edge(nearest, node)
+        else:
+            print(f"WARNING: no substation or power plant to connect the data center at {node} to.")
+        added.append(node)
+    return added
+
+
+def placeDataCenters(state, PG):
+    """ADDED: open the placement window, wait until it is closed, then add the finalized data
+    centers to PG (connected to their nearest dsub). Returns the list of new node ids
+    (empty if nothing was placed or the window was closed without finalizing)."""
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = DataCenterPlacementWindow(state, PG)
+    window.show()
+    app.exec()
+    if not window.finalized or not window.placements:
+        return []
+    return addDataCentersToNetwork(PG, window.placements)
 
 
 # =============================================================================

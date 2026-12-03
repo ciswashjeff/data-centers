@@ -61,6 +61,12 @@ edgeAttributeTable = pd.read_csv("sample-data/edgeAttributeTable.tsv", sep='\t')
 ambientMultiplierTable = pd.read_csv("sample-data/ambientMultiplierTable.csv").set_index('type')
 weatherMultiplierTable = pd.read_csv("sample-data/weatherMultiplierTable.csv").set_index('type')
 
+# CHANGED: let the user place new data centers on the EnviroGrid before the simulation runs.
+# The finalized data centers are added to PG and connected to their nearest distribution
+# substation, so they are part of the power, AI-training, blackout and pollution calculations.
+newDataCenters = gui.placeDataCenters(state, PG)
+print(f"New data centers added: {len(newDataCenters)} {newDataCenters}")
+
 # Print information about the loaded graph and data tables.
 # These outputs are useful for checking that the files loaded correctly
 # and that the graph contains the expected nodes, edges, and attributes.
