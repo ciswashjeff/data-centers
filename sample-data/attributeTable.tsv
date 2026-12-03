@@ -9,3 +9,11 @@ tsub	0	0
 dsub	0	0
 urban	0	5000000
 suburban	0	2500000
+coal	900000	0
+natural_gas_combined	900000	0
+natural_gas_turbine	900000	0
+oil	900000	0
+biomass	900000	0
+geothermal	900000	0
+landfill_gas	900000	0
+ 
