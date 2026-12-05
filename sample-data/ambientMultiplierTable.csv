@@ -4,5 +4,5 @@ wind,(288.15/(temp+273.15)),wind**3
 hydroelectric,1,1
 nuclear,1-(0.5*temp),1
 thermal,1,1
-gas,1-(0.1*abs(temp-59)),1
+gas,1-(0.1*abs(temp-15)),1
 coal,1-(0.05*temp),1

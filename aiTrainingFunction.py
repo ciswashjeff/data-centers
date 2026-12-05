@@ -56,7 +56,7 @@ def aitraining_sized(PG, node_id, day, training_runs=(1, 5), training_hours=1):
     }
 
 
-def aitraining_default(PG, node_id, day, training_runs=(1, 5), training_hours=1):
+def aiTrainingDefault(PG, node_id, day, training_runs=(1, 5), training_hours=1):
     """Ignores size; every data center is medium (8,192 GPUs)."""
 
     # Data center assumptions.

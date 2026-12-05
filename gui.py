@@ -26,10 +26,11 @@ import numpy as np
 import pandas as pd
 import networkx as nx
 
+import matplotlib.patches   # CHANGED: circle for the wind compass
 import matplotlib.patheffects as pe  # (no matplotlib.use(): we embed the Qt canvas directly, leaving main.py's pyplot backend alone)
 from matplotlib import colormaps
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.colors import ListedColormap, LogNorm, Normalize, PowerNorm, to_hex
+from matplotlib.colors import ListedColormap, LogNorm, Normalize, to_hex
 from matplotlib.figure import Figure
 
 from PyQt6.QtCore import Qt, QPointF, QRect, QTimer, QVariantAnimation
@@ -49,7 +50,9 @@ from PyQt6.QtWidgets import (
 # state recorded at each step (currState).
 TEMPERATURE_UNIT = "°C"      # CONFIRM: unit of testTemp in main.py
 WIND_MPH = None              # set a number to show wind in the readout (None hides it)
-WEATHER_ICONS = {"Clear": "☀", "Cloudy": "☁", "Rain": "🌧", "Storm": "⛈"}  # unknown states get no icon
+# CHANGED: added "Raining", "Snowing" and "Hail" (the states functions.nextWeatherState returns)
+WEATHER_ICONS = {"Clear": "☀", "Cloudy": "☁", "Rain": "🌧", "Raining": "🌧", "Storm": "⛈",
+                 "Snowing": "❄", "Hail": "🧊"}  # unknown states get no icon
 
 # --- simulation ---
 PLAY_INTERVAL_MS = 200       # animation speed
@@ -60,14 +63,14 @@ AGGREGATE_FUNC = np.nansum
 
 # --- base grid colors: colorblind-safe triad (Okabe-Ito) ---
 CELL_LABELS = {0: "Nature", 1: "Suburban", 2: "Urban"}
-CELL_COLORS = {0: "#009E73", 1: "#E69F00", 2: "#0072B2"}
-NO_DATA_COLOR = "#BDBDBD"    # value -1 (and missing heatmap data)
+CELL_COLORS = {0: "#A8C9A0", 1: "#E8C878", 2: "#8DB8D8"}
+NO_DATA_COLOR = "#E6E6E6"    # value -1 (and missing heatmap data)
 
 # --- one colorblind-safe sequential colormap per tab ---
 HEATMAP_CMAPS = {"air": "cividis", "heat": "inferno", "water": "YlGnBu"}
 # Tabs drawn on a log colour scale (values spanning many orders of magnitude).
 # LOG_DECADES = how many powers of ten below the maximum are still coloured.
-HEATMAP_LOG = {"water": True}
+HEATMAP_LOG = {"water": True, "heat": True}   # CHANGED: heat added
 LOG_DECADES = 6
 
 # --- network styling ---
@@ -89,10 +92,10 @@ NODE_MARKER_COLUMN = None        # e.g. "marker" if attributeTable has such a co
 # CHANGED: one UNIQUE marker per node type (previously 4 shapes were cycled over 12 types, so e.g.
 # datacenter and suburban were both squares). Supported markers: o s ^ v < > D d p h 8 * P X
 NODE_MARKERS = {
-    "coal": "o", "gas": "p", "nuclear": "h", "solar": "D", "wind": "P",
-    "hydroelectric": "X", "thermal": "8",
-    "tsub": "^", "dsub": "v", "datacenter": "s",
-    "urban": "*", "suburban": "d",   # CHANGED: suburban was "<" (a triangle); "d" = thin diamond, used by no other type
+    "coal": "o", "gas": "o", "nuclear": "o", "solar": "o", "wind": "o",
+    "hydroelectric": "o", "thermal": "o",
+    "tsub": "^", "dsub": "^", "datacenter": "X",
+    "urban": "d", "suburban": "d",   # CHANGED: suburban was "<" (a triangle); "d" = thin diamond, used by no other type
 }
 # CHANGED: shapes handed out, in order, to any type not listed above (never a shape already in use)
 AUTO_MARKERS = ["o", "s", "^", "v", "<", ">", "D", "d", "p", "h", "8", "*", "P", "X"]
@@ -102,8 +105,10 @@ POWER_PLANT_COLORS = {           # CHANGED: Okabe-Ito colours for the types powe
     "wind": "#56B4E9", "hydroelectric": "#0072B2", "thermal": "#E69F00",
 }
 # CHANGED: tsub and dsub are both triangles, so they get clearly different colours (dark vs light purple/pink)
-SUBSTATION_COLORS = {"tsub": "#6A3D9A", "dsub": "#FF8CC8"}
-DEFAULT_NODE_COLOR = "#222222"
+SUBSTATION_COLORS = {"tsub": "#FF6F61", "dsub": "#008080"}
+# Suburban and Urban colors
+AREA_COLORS = {"suburban": "#6A3D9A", "urban": "#D63384"}
+DEFAULT_NODE_COLOR = "#EAC435"
 EDGE_STYLES = {                  # edge type -> (label, linewidth, linestyle)  (CONFIRM meanings)
     "ehv": ("ehv", 3.0, "-"),
     "hv": ("hv", 2.0, "-"),
@@ -111,6 +116,14 @@ EDGE_STYLES = {                  # edge type -> (label, linewidth, linestyle)  (
 }
 
 GRAPH_COLORS = {"top": "#0072B2", "bottom": "#D55E00"}
+# CHANGED: y-axis units of the line charts (the top chart sums each heat map over all cells)
+GRAPH_UNITS = {"air": "tonnes CO₂", "heat": "°C, summed over cells",
+               "water": "mg/L, summed over cells"}
+POWER_UNIT = "W"
+
+# CHANGED: 16-point compass, angle in degrees clockwise from north (direction the wind comes FROM)
+COMPASS_POINTS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+                  "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
 PANEL_WIDTH = 400
 
 
@@ -133,7 +146,9 @@ class SimulationModel:
 
     def __init__(self, state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG,
                  attributeTable, edgeAttributeTable,
-                 supplyHistory, weatherHistory, temperature):
+                 supplyHistory, weatherHistory, temperature,
+                 tempHistory=None, windDirHistory=None,   # CHANGED: per-day temperature and wind
+                 statusHistory=None):                     # CHANGED: per-day node statuses
         self.state = state
         self.size = len(state)
         self.state_array = np.array(state, dtype=float)
@@ -144,6 +159,9 @@ class SimulationModel:
         self.supply_history = supplyHistory
         self.weather_history = weatherHistory
         self.temperature = temperature
+        self.temp_history = tempHistory or []          # CHANGED: temperature for each day
+        self.wind_dir_history = windDirHistory or []   # CHANGED: 24 hourly wind directions per day
+        self.status_history = statusHistory or []      # CHANGED: {node: status} for each day
 
         self.PG = PG
         self.attributeTable = attributeTable
@@ -155,6 +173,37 @@ class SimulationModel:
         self.node_pos = {n: node_xy(n, d, self.rows) for n, d in PG.nodes(data=True)}   # CHANGED
         self.report_node_positions()
         self.check_residential_types()   # CHANGED
+
+    def temperature_at(self, step):
+        """CHANGED: that day's temperature from tempHistory (falls back to the single value)."""
+        if step < len(self.temp_history):
+            return self.temp_history[step]
+        return self.temperature
+
+    def status_at(self, node, step):
+        """CHANGED: a node's status on that day from statusHistory; falls back to the node's
+        current "status" attribute when no history was recorded."""
+        if step < len(self.status_history) and node in self.status_history[step]:
+            return self.status_history[step][node]
+        return self.PG.nodes[node].get("status", "")
+
+    def wind_to_deg(self, step):
+        """CHANGED: average wind direction for the day, as the compass bearing the wind blows TO
+        (degrees clockwise from north). The 24 hourly 'from' directions are averaged as unit
+        vectors. Returns (bearing, name of the average 'from' direction), or (None, None) when
+        there is no data or the directions cancel out."""
+        if step >= len(self.wind_dir_history):
+            return None, None
+        x = y = 0.0
+        for d in self.wind_dir_history[step]:
+            if d in COMPASS_POINTS:
+                a = math.radians(COMPASS_POINTS.index(d) * 22.5)
+                x += math.sin(a)
+                y += math.cos(a)
+        if math.hypot(x, y) < 1e-9:
+            return None, None
+        from_deg = math.degrees(math.atan2(x, y)) % 360
+        return (from_deg + 180) % 360, COMPASS_POINTS[int(round(from_deg / 22.5)) % 16]
 
     def weather_at(self, step):
         if step < len(self.weather_history):
@@ -222,9 +271,6 @@ class SimulationModel:
     def norm(self, var):
         """Colour normalisation for a heatmap tab (log or linear)."""
         lo, hi = self.value_range(var)
-        if var in ("air", "heat"):
-            return PowerNorm(gamma=0.25, vmin=0, vmax=hi if hi > 0 else 1, clip=True)
-                
         if HEATMAP_LOG.get(var, False):
             return LogNorm(vmin=lo, vmax=hi if hi > lo else lo * 10, clip=True)
         return Normalize(vmin=lo, vmax=hi if hi > lo else lo + 1)
@@ -253,7 +299,7 @@ class SimulationModel:
             line = f"  {str(t):14s} {inside:4d} / {len(items):<4d}"
             if ARRAY_INDEX_TYPES is not None and t not in ARRAY_INDEX_TYPES:
                 alt = 0
-                for n, _ in items:
+                for n, d in items:
                     a, b = ast.literal_eval(n) if isinstance(n, str) else n
                     x, y = (a, b) if ID_ORDER == "col_row" else (b, a)
                     alt += cell_value(x, y if GENERATOR_ROWS_FROM_SOUTH else self.rows - 1 - y) >= 0
@@ -306,12 +352,13 @@ class SimulationModel:
                 marker = self.attributeTable.loc[t, NODE_MARKER_COLUMN]
             if marker is None:
                 marker = next(auto)
-            styles[t] = (marker, POWER_PLANT_COLORS.get(t, SUBSTATION_COLORS.get(t, DEFAULT_NODE_COLOR)))
+            styles[t] = (marker, POWER_PLANT_COLORS.get(t, SUBSTATION_COLORS.get(t, AREA_COLORS.get(t, DEFAULT_NODE_COLOR))))
+            #styles[t] = (marker, POWER_PLANT_COLORS.get(t, SUBSTATION_COLORS.get(t, DEFAULT_NODE_COLOR)))
         return styles
 
 
 # =============================================================================
-# GRID VIEW  
+# GRID VIEW
 # =============================================================================
 
 class GridView(FigureCanvas):
@@ -320,17 +367,31 @@ class GridView(FigureCanvas):
         fig = Figure(layout=None)
         super().__init__(fig)
         self.ax = fig.add_axes([0.01, 0.01, 0.98, 0.98])
+        self.compass_ax = fig.add_axes([0.86, 0.79, 0.13, 0.20])   # CHANGED: wind compass, top-right corner
+        self.wind = (None, None)                                    # CHANGED: (bearing to, name from)
         self.var = None          # None -> base grid, else "air"/"heat"/"water"
         self.step = 0
         self.show_network = True
+        self.visible_node_types = set(model.node_styles)
+        self.show_edges = True
+        self.white_edges = False   # ADDED: "White Edges" toggle
 
         base = ListedColormap([CELL_COLORS[0], CELL_COLORS[1], CELL_COLORS[2]])
         base.set_bad(NO_DATA_COLOR)
         self.base_cmap = base
         self.redraw()
 
-    def set_view(self, var, step, show_network):
+    def set_view(self, var, step, show_network, visible_node_types=None, show_edges=True,
+                 wind=(None, None),   # CHANGED: wind = (bearing the wind blows to, name of 'from' direction)
+                 white_edges=False):  # ADDED: draw edges in white instead of black
         self.var, self.step, self.show_network = var, step, show_network
+        self.wind = wind
+        self.white_edges = white_edges   # ADDED
+        self.visible_node_types = (
+            set(self.model.node_styles) if visible_node_types is None
+            else set(visible_node_types)
+        )
+        self.show_edges = show_edges
         self.redraw()
 
     def heat_cmap(self, var):
@@ -348,9 +409,7 @@ class GridView(FigureCanvas):
         # CHANGED: grid lines are now each cell's own border (black), drawn at sub-pixel
         # accuracy; the old ax.grid() lines were snapped to pixels and some vanished.
         mesh_kw = dict(edgecolors="black", linewidth=1.0, antialiased=True)
-        if self.var in ("air", "heat"):
-                    mesh_kw = dict(edgecolors="black", linewidth=1.0, antialiased=True)
-        
+
         if self.var is None:
             data = np.ma.masked_where(m.state_array < 0, m.state_array)
             ax.pcolormesh(x_edges, y_edges, data, cmap=self.base_cmap, vmin=0, vmax=2, **mesh_kw)
@@ -371,35 +430,67 @@ class GridView(FigureCanvas):
 
         if self.show_network:
             self._draw_network()
+        self._draw_compass()   # CHANGED
         self.draw_idle()
+
+    def _draw_compass(self):
+        """CHANGED: compass in the top-right corner; the arrow points where the day's average
+        wind blows TO (e.g. a wind from the north points south)."""
+        cax = self.compass_ax
+        cax.clear()
+        cax.set_xlim(-1.5, 1.5)
+        cax.set_ylim(-2.1, 1.5)
+        cax.set_aspect("equal")
+        cax.axis("off")
+        cax.add_patch(matplotlib.patches.Circle((0, 0), 1.0, facecolor="white", edgecolor="black",
+                                                linewidth=1.0, alpha=0.9))
+        for label, (x, y) in {"N": (0, 1.3), "E": (1.3, 0), "S": (0, -1.3), "W": (-1.3, 0)}.items():
+            cax.text(x, y, label, ha="center", va="center", fontsize=8, fontweight="bold")
+        bearing, from_name = self.wind
+        if bearing is None:
+            cax.text(0, 0, "no\nwind data", ha="center", va="center", fontsize=6)
+            return
+        a = math.radians(bearing)
+        dx, dy = 0.8 * math.sin(a), 0.8 * math.cos(a)
+        cax.annotate("", xy=(dx, dy), xytext=(-dx, -dy),
+                     arrowprops=dict(arrowstyle="-|>", color="black", linewidth=1.6, mutation_scale=12))
+        cax.text(0, -1.9, f"wind from {from_name}", ha="center", va="center", fontsize=7)
 
     def _draw_network(self):
         """Node ids are (row, column) tuples -> plotted at x=column, y=row."""
         PG, ax = self.model.PG, self.ax
-        outline = [pe.withStroke(linewidth=4, foreground="white")]
+        # CHANGED: removed the white outline drawn around every edge
 
         pos = self.model.node_pos   # CHANGED: positions computed once, see node_xy()
 
-        for u, v, d in PG.edges(data=True):
-            _, lw, ls = EDGE_STYLES.get(edge_type_of(d), ("", 1.5, "-"))
-            ax.plot([pos[u][0], pos[v][0]], [pos[u][1], pos[v][1]], color="black",
-                    linewidth=lw, linestyle=ls, zorder=2, path_effects=outline)
+        if self.show_edges:
+            for u, v, d in PG.edges(data=True):
+                if (node_type_of(PG.nodes[u]) not in self.visible_node_types
+                        or node_type_of(PG.nodes[v]) not in self.visible_node_types):
+                    continue
+                _, lw, ls = EDGE_STYLES.get(edge_type_of(d), ("", 1.5, "-"))
+                ax.plot([pos[u][0], pos[v][0]], [pos[u][1], pos[v][1]],
+                        color="white" if self.white_edges else "black",   # ADDED: edge colour toggle
+                        linewidth=lw, linestyle=ls, zorder=2)
 
         by_type = {}
         for node, d in PG.nodes(data=True):
-            by_type.setdefault(node_type_of(d), []).append(node)
+            node_type = node_type_of(d)
+            if node_type in self.visible_node_types:
+                by_type.setdefault(node_type, []).append(node)
         for t, nodes in by_type.items():
-            marker, color = self.model.node_styles.get(t, ("o", DEFAULT_NODE_COLOR))
-            ax.scatter(
-                            [pos[n][0] for n in nodes],
-                            [pos[n][1] for n in nodes],
-                            marker=marker,
-                            s=45 if self.var in ("air", "heat") else 170,
-                            facecolors="none" if self.var in ("air", "heat") else color,
-                            edgecolors="white",
-                            linewidths=1.2,
-                            zorder=3
-                        )
+            marker, color = self.model.node_styles[t]
+            # CHANGED: nodes whose status is "offline" on the selected day are drawn hollow
+            # (outline only, in the node type's colour); online nodes keep the white outline.
+            offline = [n for n in nodes
+                       if str(self.model.status_at(n, self.step)).lower() == "offline"]
+            online = [n for n in nodes if n not in offline]
+            if online:
+                ax.scatter([pos[n][0] for n in online], [pos[n][1] for n in online], marker=marker,
+                           s=170, c=color, edgecolors="white", linewidths=1.2, zorder=3)
+            if offline:
+                ax.scatter([pos[n][0] for n in offline], [pos[n][1] for n in offline], marker=marker,
+                           s=170, facecolors="none", edgecolors=color, linewidths=1.8, zorder=3)
         ax.set_xlim(-0.5, self.model.cols - 0.5)   # CHANGED
         ax.set_ylim(self.model.rows - 0.5, -0.5)   # CHANGED
 
@@ -489,12 +580,32 @@ class SymbolKeyWidget(QWidget):
 
     def __init__(self, model):
         super().__init__()
-        self.setMinimumHeight(68)
-        self.nodes = [(str(t), mk, col) for t, (mk, col) in model.node_styles.items()]
-        self.edges = [(lbl, lw, ls) for (lbl, lw, ls) in EDGE_STYLES.values()]
-        # CHANGED: the key was cut off at the bottom with this many types; reserve a row per
-        # 3 types (the narrowest layout) plus the edge-style row.
-        self.setMinimumHeight(18 * math.ceil(len(self.nodes) / 3) + 48)
+
+        # Group node types by their marker symbol.
+        grouped = {}
+        for node_type, (marker, color) in model.node_styles.items():
+            grouped.setdefault(marker, []).append(
+                (str(node_type), marker, color)
+            )
+
+        # Store each marker group separately.
+        self.node_groups = [
+            sorted(group, key=lambda x: x[0])
+            for marker, group in sorted(grouped.items())
+        ]
+        self._node_styles = dict(model.node_styles)
+
+        self.edges = [
+            (lbl, lw, ls)
+            for (lbl, lw, ls) in EDGE_STYLES.values()
+        ]
+        self.visible_node_types = set(model.node_styles)
+        self.on_toggle = None
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click a node type to show or hide it")
+
+        # Reserve enough height for each marker group.
+        self.setMinimumHeight(22 * len(self.node_groups) + 48)
 
     @staticmethod
     def _marker_polygon(marker, c, r):
@@ -544,34 +655,79 @@ class SymbolKeyWidget(QWidget):
             return QPolygonF(pts)
         return None  # circle / fallback
 
+
+    def set_visible_node_types(self, visible):
+        self.visible_node_types = set(visible)
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            y = 4
+            for group in self.node_groups:
+                x = 6
+                for text, marker, color in group:
+                    if QRect(x, y, 110, 16).contains(
+                            int(event.position().x()), int(event.position().y())):
+                        node_type = next(
+                            t for t, (m, c) in self._node_styles.items()
+                            if str(t) == text and m == marker and c == color
+                        )
+                        if node_type in self.visible_node_types:
+                            self.visible_node_types.remove(node_type)
+                        else:
+                            self.visible_node_types.add(node_type)
+                        self.update()
+                        if self.on_toggle is not None:
+                            self.on_toggle(node_type)
+                        return
+                    x += 110
+                y += 22
+        super().mousePressEvent(event)
+
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
         text_pen = QPen(self.palette().text().color())
-        x, y = 6, 4
-        for text, marker, color in self.nodes:
-            p.setPen(QPen(QColor("white"), 1))
-            p.setBrush(_qcolor(color))
-            c = QPointF(x + 7, y + 8)
-            poly = self._marker_polygon(marker, c, 6)
-            if poly is None:
-                p.drawEllipse(c, 6, 6)
-            else:
-                p.drawPolygon(poly)
-            p.setPen(text_pen)
-            p.drawText(QRect(x + 18, y, 80, 16), Qt.AlignmentFlag.AlignVCenter, text)
-            x += 100
-            if x > self.width() - 100:
-                x, y = 6, y + 18
-        x, y = 6, y + 22
-        for text, lw, ls in self.edges:
-            pen = QPen(self.palette().text().color(), lw)
-            pen.setStyle(Qt.PenStyle.DashLine if ls == "--" else Qt.PenStyle.SolidLine)
-            p.setPen(pen)
-            p.drawLine(x, y + 8, x + 24, y + 8)
-            p.setPen(text_pen)
-            p.drawText(QRect(x + 30, y, 90, 16), Qt.AlignmentFlag.AlignVCenter, text)
-            x += 130
+        y = 4
+
+        # Draw each marker group on its own row.
+        for group in self.node_groups:
+            x = 6
+
+            for text, marker, color in group:
+                node_type = next(
+                    t for t, (m, c) in self._node_styles.items()
+                    if str(t) == text and m == marker and c == color
+                )
+                enabled = node_type in self.visible_node_types
+                p.setOpacity(1.0 if enabled else 0.25)
+                p.setPen(QPen(QColor("white"), 1))
+                p.setBrush(_qcolor(color))
+
+                c = QPointF(x + 7, y + 8)
+                poly = self._marker_polygon(marker, c, 6)
+
+                if poly is None:
+                    p.drawEllipse(c, 6, 6)
+                else:
+                    p.drawPolygon(poly)
+
+                p.setPen(text_pen)
+                p.drawText(
+                    QRect(x + 18, y, 90, 16),
+                    Qt.AlignmentFlag.AlignVCenter,
+                    text
+                )
+                p.setOpacity(1.0)
+
+                x += 110
+
+            y += 22
+
+        # Draw edge legend below the node groups.
+        y += 4
+        x = 6
 
 
 # =============================================================================
@@ -618,7 +774,7 @@ class GraphPanel(QWidget):
             ax.text(0.5, 0.5, "No data yet", transform=ax.transAxes,
                     ha="center", va="center", color="0.5")
         ax.set_title(title, fontsize=10)
-        ax.set_xlabel("Simulation step")
+        ax.set_xlabel("Day")   # CHANGED: was "Simulation step"
         ax.set_ylabel(ylabel)
         ax.set_xlim(0, max(len(self.x) - 1, 1))
         self.canvas.draw_idle()
@@ -637,7 +793,7 @@ class GraphPanel(QWidget):
             names = list(self.series)
             with open(path, "w", newline="") as f:
                 w = csv.writer(f)
-                w.writerow(["step"] + names)
+                w.writerow(["day"] + names)   # CHANGED: was "step"
                 for i, step in enumerate(self.x):
                     w.writerow([step] + [self.series[n][i] for n in names])
         else:
@@ -660,6 +816,7 @@ class MainWindow(QMainWindow):
         self.weather_label = QLabel()
         self.weather_label.setStyleSheet("font-size: 16px; font-weight: bold;")
 
+        '''
         self.grid = GridView(model)
         self.legend = LegendWidget()
         self.symbol_key = SymbolKeyWidget(model)
@@ -667,6 +824,24 @@ class MainWindow(QMainWindow):
         legend_row = QHBoxLayout()
         legend_row.addWidget(self.legend, 3)
         legend_row.addWidget(self.symbol_key, 2)
+        '''
+        self.grid = GridView(model)
+        self.legend = LegendWidget()
+        self.symbol_key = SymbolKeyWidget(model)
+        self.visible_node_types = set(model.node_styles)
+        self.symbol_key.on_toggle = self.toggle_node_type
+
+        # Put both legends inside a container so they can be hidden together.
+        legend_row = QHBoxLayout()
+        legend_row.addWidget(self.legend, 3)
+        legend_row.addWidget(self.symbol_key, 2)
+
+        self.legend_container = QWidget()
+        self.legend_container.setLayout(legend_row)
+
+        self.legend_check = QCheckBox("Show Legend")
+        self.legend_check.setChecked(True)
+        self.legend_check.toggled.connect(self.legend_container.setVisible)
 
         self.play_btn = QPushButton("▶ Play")
         self.play_btn.setFixedWidth(80)
@@ -685,10 +860,9 @@ class MainWindow(QMainWindow):
         left = QVBoxLayout()
         left.addWidget(self.weather_label)
         left.addWidget(self.grid, 1)
-        left.addLayout(legend_row)
+        left.addWidget(self.legend_check)
+        left.addWidget(self.legend_container)
         left.addLayout(slider_row)
-        left_widget = QWidget()
-        left_widget.setLayout(left)
 
         # ---------- right (collapsible) panel ----------
         self.tab_buttons = {}
@@ -704,6 +878,15 @@ class MainWindow(QMainWindow):
         self.net_check.setChecked(True)
         self.net_check.toggled.connect(self.refresh)
 
+        self.edges_check = QCheckBox("Show Edges")
+        self.edges_check.setChecked(True)
+        self.edges_check.toggled.connect(self.refresh)
+
+        # ADDED: switch the edge colour between black (default) and white
+        self.white_edges_check = QCheckBox("White Edges")
+        self.white_edges_check.setChecked(False)
+        self.white_edges_check.toggled.connect(self.refresh)
+
         self.top_graph = GraphPanel("Aggregate", GRAPH_COLORS["top"])
         self.bottom_graph = GraphPanel("Energy supply", GRAPH_COLORS["bottom"])
 
@@ -712,6 +895,8 @@ class MainWindow(QMainWindow):
         inner_layout = QVBoxLayout(inner)
         inner_layout.addLayout(tab_row)
         inner_layout.addWidget(self.net_check)
+        inner_layout.addWidget(self.edges_check)
+        inner_layout.addWidget(self.white_edges_check)   # ADDED: directly under "Show Edges"
         inner_layout.addWidget(self.top_graph)
         inner_layout.addWidget(self.bottom_graph)
         inner_layout.addStretch(1)   # blank space reserved for future widgets
@@ -734,6 +919,9 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         root = QHBoxLayout(central)
+
+        left_widget = QWidget()
+        left_widget.setLayout(left)
         root.addWidget(left_widget, 1)
         root.addWidget(self.collapse_btn)
         root.addWidget(self.panel)
@@ -750,7 +938,8 @@ class MainWindow(QMainWindow):
     # ----- helpers -----
     def _weather_text(self, step):
         cond = self.model.weather_at(step)
-        parts = [f"{self.model.temperature} {TEMPERATURE_UNIT}"]
+        # CHANGED: that day's temperature from tempHistory, rounded to 0 decimals
+        parts = [f"{float(self.model.temperature_at(step)):.0f} {TEMPERATURE_UNIT}"]
         if cond:
             parts.append(f"{WEATHER_ICONS.get(cond, '')} {cond}".strip())
         if WIND_MPH is not None:
@@ -764,6 +953,14 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # ----- slots -----
+    def toggle_node_type(self, node_type):
+        if node_type in self.visible_node_types:
+            self.visible_node_types.remove(node_type)
+        else:
+            self.visible_node_types.add(node_type)
+        self.symbol_key.set_visible_node_types(self.visible_node_types)
+        self.refresh()
+
     def on_tab_clicked(self, var):
         # Clicking the active tab again returns to the base grid (see notes).
         self.active_var = None if self.active_var == var else var
@@ -800,10 +997,19 @@ class MainWindow(QMainWindow):
 
     def refresh(self, *_):
         step = self.slider.value()
-        self.step_label.setText(f"Step {step} / {self.slider.maximum()}")
+        self.step_label.setText(f"Day {step} / {self.slider.maximum()}")   # CHANGED: was "Step"
         self.weather_label.setText(self._weather_text(step))
 
-        self.grid.set_view(self.active_var, step, self.net_check.isChecked())
+        visible_node_types = self.visible_node_types
+        self.grid.set_view(
+            self.active_var,
+            step,
+            self.net_check.isChecked(),
+            visible_node_types,
+            self.edges_check.isChecked(),
+            self.model.wind_to_deg(step),   # CHANGED: wind compass
+            self.white_edges_check.isChecked()   # ADDED: edge colour toggle
+        )
 
         if self.active_var:
             lo, hi = self.model.value_range(self.active_var)
@@ -819,21 +1025,173 @@ class MainWindow(QMainWindow):
         self.top_graph.set_data(
             f"{var.capitalize()} - aggregate over all squares", steps,
             {f"{var} ({AGGREGATE_FUNC.__name__})": self.model.aggregate_series(var)},
-            var.capitalize(), marker_x=step)
+            f"{var.capitalize()} ({GRAPH_UNITS[var]})", marker_x=step)   # CHANGED: units
         self.bottom_graph.set_data(
-            "Aggregate energy supply", steps,
-            {"energy supply": self.model.supply_series()},
-            "Energy supply", marker_x=step)
+            "Net power", steps,   # CHANGED: title was "Aggregate energy supply"
+            {f"net power ({POWER_UNIT})": self.model.supply_series()},
+            f"Net power ({POWER_UNIT})", marker_x=step)   # CHANGED: units
+
+
+# =============================================================================
+# DATA CENTER PLACEMENT  (ADDED: opened from main.py before the simulation runs)
+# =============================================================================
+
+PLACEMENT_COLOR = "#E41A1C"   # ADDED: colour of the "new data center" indicator
+
+
+class DataCenterPlacementWindow(QWidget):
+    """ADDED: shows the EnviroGrid with the current power network. Clicking an empty county
+    cell places a new data center indicator there; clicking an indicator removes it.
+    "Finalize" closes the window and keeps the placements, "Clear" removes them all.
+    Closing the window with X discards the placements."""
+
+    def __init__(self, state, PG):
+        super().__init__()
+        self.setWindowTitle("Place new data centers")
+        # Reuse the main window's grid drawing (grid + network); no heat maps are needed here.
+        self.model = SimulationModel(state, [], [], [], PG, pd.DataFrame(), pd.DataFrame(),
+                                     [], [], None)
+        self.placements = []      # (col, row) cells chosen by the user
+        self.finalized = False
+        self._markers = None
+
+        self.info = QLabel("Click an empty cell inside the county to place a data center. "
+                           "Click a red marker to remove it.")
+        self.info.setWordWrap(True)
+        self.count_label = QLabel()
+
+        self.grid = GridView(self.model)
+        self.grid.compass_ax.set_visible(False)   # no wind data before the simulation
+        self.grid.mpl_connect("button_press_event", self._on_click)
+
+        finalize_btn = QPushButton("Finalize placements")
+        finalize_btn.clicked.connect(self._finalize)
+        clear_btn = QPushButton("Clear placements")
+        clear_btn.clicked.connect(self._clear)
+
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.count_label, 1)
+        buttons.addWidget(clear_btn)
+        buttons.addWidget(finalize_btn)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.info)
+        layout.addWidget(self.grid, 1)
+        layout.addLayout(buttons)
+        self.resize(1000, 900)
+        self._draw_markers()
+
+    # ----- helpers -----
+    def _occupied_cells(self):
+        """Cells that already hold a power-grid node."""
+        return {(int(round(x)), int(round(y))) for x, y in self.model.node_pos.values()}
+
+    def _draw_markers(self):
+        if self._markers is not None:
+            self._markers.remove()
+            self._markers = None
+        if self.placements:
+            marker = self.model.node_styles.get("datacenter", ("s", None))[0]
+            self._markers = self.grid.ax.scatter(
+                [c for c, r in self.placements], [r for c, r in self.placements],
+                marker=marker, s=120, c=PLACEMENT_COLOR, edgecolors="white",
+                linewidths=1.2, zorder=5)
+        n = len(self.placements)
+        self.count_label.setText(f"{n} new data center{'s' if n != 1 else ''} placed")
+        self.grid.draw_idle()
+
+    # ----- events -----
+    def _on_click(self, event):
+        if event.inaxes is not self.grid.ax or event.xdata is None or event.button != 1:
+            return
+        col, row = int(round(event.xdata)), int(round(event.ydata))
+
+        # Clicking on (or right next to) an indicator removes it.
+        for p in self.placements:
+            if math.hypot(p[0] - event.xdata, p[1] - event.ydata) <= 0.8:
+                self.placements.remove(p)
+                self.info.setText(f"Removed the data center at (col {p[0]}, row {p[1]}).")
+                self._draw_markers()
+                return
+
+        if not (0 <= row < self.model.rows and 0 <= col < self.model.cols) \
+                or self.model.state_array[row, col] < 0:
+            self.info.setText("That cell is outside the county - choose a coloured cell.")
+            return
+        if (col, row) in self._occupied_cells():
+            self.info.setText(f"(col {col}, row {row}) already holds a power-grid node - choose an empty cell.")
+            return
+        self.placements.append((col, row))
+        self.info.setText(f"Placed a data center at (col {col}, row {row}). Click it again to remove it.")
+        self._draw_markers()
+
+    def _clear(self):
+        self.placements.clear()
+        self.info.setText("All placements cleared.")
+        self._draw_markers()
+
+    def _finalize(self):
+        self.finalized = True
+        self.close()
+
+
+def addDataCentersToNetwork(PG, cells):
+    """ADDED: add a data center node at each (col, row) cell and connect it to the nearest
+    distribution substation (dsub). Attributes are copied from an existing data center when
+    there is one (so the AI-training / generator functions find what they need), otherwise
+    type="datacenter" and status="online" only. Node ids use the same form as the existing
+    ids: the string "(col, row)" or the tuple (col, row). Returns the new node ids."""
+    def cell_of(n):
+        n = ast.literal_eval(n) if isinstance(n, str) else n
+        return int(n[0]), int(n[1])
+
+    string_ids = any(isinstance(n, str) for n in PG.nodes)
+    template = next((dict(d) for n, d in PG.nodes(data=True) if node_type_of(d) == "datacenter"), {})
+    template.update({"type": "datacenter", "status": "online"})
+
+    # Feed from the nearest dsub; fall back to the next tier up if the network has none.
+    plant_types = {"solar", "hydroelectric", "wind", "thermal", "nuclear", "coal", "gas"}
+    suppliers = ([n for n, d in PG.nodes(data=True) if node_type_of(d) == "dsub"]
+                 or [n for n, d in PG.nodes(data=True) if node_type_of(d) == "tsub"]
+                 or [n for n, d in PG.nodes(data=True) if node_type_of(d) in plant_types])
+
+    added = []
+    for col, row in cells:
+        node = f"({col}, {row})" if string_ids else (col, row)
+        PG.add_node(node, **template)
+        if suppliers:
+            nearest = min(suppliers, key=lambda s: (cell_of(s)[0] - col) ** 2 + (cell_of(s)[1] - row) ** 2)
+            PG.add_edge(nearest, node)
+        else:
+            print(f"WARNING: no substation or power plant to connect the data center at {node} to.")
+        added.append(node)
+    return added
+
+
+def placeDataCenters(state, PG):
+    """ADDED: open the placement window, wait until it is closed, then add the finalized data
+    centers to PG (connected to their nearest dsub). Returns the list of new node ids
+    (empty if nothing was placed or the window was closed without finalizing)."""
+    app = QApplication.instance() or QApplication(sys.argv)
+    window = DataCenterPlacementWindow(state, PG)
+    window.show()
+    app.exec()
+    if not window.finalized or not window.placements:
+        return []
+    return addDataCentersToNetwork(PG, window.placements)
 
 
 # =============================================================================
 
 def run(state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG, attributeTable, edgeAttributeTable,
-        supplyHistory, weatherHistory, temperature):
+        supplyHistory, weatherHistory, temperature,
+        tempHistory=None, windDirHistory=None,   # CHANGED: per-day temperature and wind directions
+        statusHistory=None):                     # CHANGED: per-day node statuses
     """Entry point called from main.py (runGUI). Blocks until the window closes."""
     app = QApplication.instance() or QApplication(sys.argv)
     window = MainWindow(SimulationModel(state, airHeatMaps, heatHeatMaps, waterHeatMaps, PG, attributeTable,
                                         edgeAttributeTable, supplyHistory,
-                                        weatherHistory, temperature))
+                                        weatherHistory, temperature,
+                                        tempHistory, windDirHistory, statusHistory))   # CHANGED
     window.show()
     return app.exec()
